@@ -163,6 +163,12 @@ class PluginService : Service() {
     private var ecuLevelPid: String? = null
     private var ecuFuelResolved: Boolean = false
     private var logged012fWrite: Boolean = false
+    /** Diagnostics only: last setPid result per PID name this connection (logged on first sight and on change). */
+    private val setPidResults = HashMap<String, String>()
+    /** Diagnostics only: bumped per connection so a pending stock-slot read-back from an old connection is dropped. */
+    private var stockReadbackGen = 0
+    private var stockLastSent: Float = Float.NaN
+    private var stockLastFeed: String = ""
     private var lastNoticeText: String? = null
     private var lastNoticeChannel: String? = null
     /** Flow units fixed for the open session; null until the first flow read of a session. */
@@ -1531,6 +1537,7 @@ class PluginService : Service() {
         fordPid = null; speedPid = null; fuelUsedPid = null; galHrPid = null; galMinPid = null; mpgPid = null
         mpgUnit = ""; galHrUnit = ""; galMinUnit = ""; sessionFlowHrUnit = null; sessionFlowMinUnit = null
         lastRawPct = null; lastLiveLine = null; loggedFlowUnit = false; logged012fWrite = false
+        resetStockDiagnostics()
         driveSourcesLogged = false; fuelDetect = null; fuelDetectTried = false; detectQueue = null
         lastActive = FixFuelPrefs.ACTIVE_TANK1
         tanks.clear()
@@ -2001,6 +2008,7 @@ class PluginService : Service() {
             ecuLevelPid?.takeIf { it != ecuLevelName && !isFordName(it) }?.let { setPid(t, it, "Fuel", "%", 100f, Float.NaN) }
         }
         logged012fWrite = false
+        resetStockDiagnostics()
         lastRawPct = null
         lastLiveLine = null
         FixFuelPrefs.setLive(this, "")
@@ -2113,15 +2121,74 @@ class PluginService : Service() {
             return
         }
         val v = corrected.toFloat()
-        setPid(t, ecuLevelName, "Fuel", "%", rmax = 100f, value = v)
+        val feed = stockFeedLabel(cfg.feed012f, bandPct, kalmanPct, pending)
+        stockLastSent = v
+        stockLastFeed = feed
+        setPid(t, ecuLevelName, "Fuel", "%", rmax = 100f, value = v, feed = feed)
         val pid = ecuLevelPid
         if (pid != null && !pid.equals(ecuLevelName, ignoreCase = true) && !isFordName(pid)) {
-            setPid(t, pid, "Fuel", "%", rmax = 100f, value = v)
+            setPid(t, pid, "Fuel", "%", rmax = 100f, value = v, feed = feed)
         }
         if (!logged012fWrite) {
             logged012fWrite = true
             FsLog.i(TAG, "write 012F mode=${cfg.feed012f} name=$ecuLevelName pid=${pid ?: "none"} value=$corrected")
+            scheduleStockReadback(v, feed)
         }
+    }
+
+    /**
+     * Diagnostics only: which input [FixFuelPrefs.feedValue] used for the stock-slot value, as "<setting>/<input>"
+     * (e.g. CORRECTED_KALMAN/kalman, CORRECTED_KALMAN/smoothed-fallback when that map has no value, SMOOTHED/smoothed).
+     */
+    private fun stockFeedLabel(mode: FeedMode, bandPct: Double?, kalmanPct: Double?, pending: Boolean): String {
+        val input = when (mode) {
+            FeedMode.OFF -> "off"
+            FeedMode.SMOOTHED -> "smoothed"
+            FeedMode.CORRECTED -> "chunk"
+            FeedMode.CORRECTED_BAND -> if (bandPct?.isFinite() == true) "band" else "smoothed-fallback"
+            FeedMode.CORRECTED_KALMAN -> if (kalmanPct?.isFinite() == true) "kalman" else "smoothed-fallback"
+        }
+        return "${mode.name}/$input" + if (pending) "(pending)" else ""
+    }
+
+    private fun resetStockDiagnostics() {
+        setPidResults.clear()
+        stockReadbackGen++
+        stockLastSent = Float.NaN
+        stockLastFeed = ""
+    }
+
+    /**
+     * Diagnostics only, once per connection: [STOCK_READBACK_MS] after the first stock fuel-level write, read the
+     * stock slot back from Torque and log it next to what was sent. Changes nothing.
+     */
+    private fun scheduleStockReadback(firstSent: Float, firstFeed: String) {
+        val gen = stockReadbackGen
+        handler.postDelayed({
+            if (destroyed || gen != stockReadbackGen) return@postDelayed
+            val t = torque
+            if (t == null) {
+                FsLog.i(TAG, "012F readback skipped: Torque not bound (firstSent=$firstSent feed=$firstFeed)")
+                return@postDelayed
+            }
+            val pids = listOfNotNull(STOCK_012F_PID, ecuLevelPid).distinctBy { it.lowercase() }
+            for (pid in pids) {
+                FsLog.i(TAG, "012F readback pid=$pid name=$ecuLevelName feed=$stockLastFeed lastSent=$stockLastSent " +
+                    "firstSent=$firstSent firstFeed=$firstFeed afterMs=$STOCK_READBACK_MS ${describeReadback(t, pid)}")
+            }
+        }, STOCK_READBACK_MS)
+    }
+
+    /** Raw read-back of one PID for the log: both Torque getters and the update time, each as returned (null/NaN/missing/error). */
+    private fun describeReadback(t: ITorqueService, pid: String): String {
+        fun err(e: Throwable?) = "error(${e?.javaClass?.simpleName}: ${e?.message})"
+        val d = runCatching { t.getPIDValuesAsDouble(arrayOf(pid)) }.fold(
+            { a -> if (a == null) "null" else if (a.isEmpty()) "missing" else a[0].toString() }, ::err)
+        val f = runCatching { t.getPIDValues(arrayOf(pid)) }.fold(
+            { a -> if (a == null) "null" else if (a.isEmpty()) "missing" else a[0].toString() }, ::err)
+        val u = runCatching { t.getPIDUpdateTime(arrayOf(pid)) }.fold(
+            { a -> if (a == null) "null" else if (a.isEmpty()) "missing" else a[0].toString() }, ::err)
+        return "asDouble=$d asFloat=$f updateTime=$u now=${System.currentTimeMillis()}"
     }
 
     private fun isFordName(s: String): Boolean = s.equals(Pids.FORD_FUEL_NAME, ignoreCase = true)
@@ -2138,12 +2205,25 @@ class PluginService : Service() {
         unit: String,
         rmax: Float,
         value: Float,
+        feed: String? = null,
     ) {
         val info = runCatching { t.setPIDInformation(name, shortName, unit, rmax, 0f, value, null) }
-        if (info.isSuccess) return
+        if (info.isSuccess) {
+            logSetPidResult(name, "setPIDInformation=${info.getOrNull()}", value, feed)
+            return
+        }
         FsLog.warn(TAG, "setPIDInformation $name", "setPIDInformation $name: ${info.exceptionOrNull()?.message}")
-        runCatching { t.setPIDData(name, shortName, unit, rmax, 0f, value) }
+        val data = runCatching { t.setPIDData(name, shortName, unit, rmax, 0f, value) }
             .onFailure { FsLog.warn(TAG, "setPIDData $name", "setPIDData $name: ${it.message}") }
+        logSetPidResult(name, "setPIDInformation=threw setPIDData=${if (data.isSuccess) data.getOrNull().toString() else "threw"}", value, feed)
+    }
+
+    /** Diagnostics only: log a setPid result once per connection per name, and again whenever it changes. */
+    private fun logSetPidResult(name: String, result: String, value: Float, feed: String?) {
+        if (setPidResults[name] == result) return
+        val prev = setPidResults.put(name, result)
+        FsLog.i(TAG, "setPid result name=$name $result" + (if (feed != null) " feed=$feed" else "") +
+            " value=$value" + if (prev != null) " (was $prev)" else "")
     }
 
     /*
@@ -3163,6 +3243,8 @@ class PluginService : Service() {
         @Volatile
         var ecuConnected: Boolean = false
         private const val ECU_FUEL_NAME = "Fuel Level (From Engine ECU)"
+        private const val STOCK_012F_PID = "2f,0"
+        private const val STOCK_READBACK_MS = 5_000L
 
         @Volatile
         var isRunning: Boolean = false
