@@ -409,7 +409,7 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
                 val expected = span * gal / 100.0
                 val diff = c.burnedGal - expected
                 if (!diff.isFinite()) continue
-                pts.put(JSONObject().put("level", (a + b) / 2.0).put("diffGal", diff))
+                pts.put(JSONObject().put("level", (c.startPct + c.endPct) / 2.0).put("diffGal", diff))
             }
         }
         o.put("points", pts)

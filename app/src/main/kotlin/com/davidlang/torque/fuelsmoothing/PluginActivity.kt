@@ -76,6 +76,7 @@ class PluginActivity : AppCompatActivity() {
     private lateinit var extrasCol: LinearLayout
     private lateinit var addBtn: MaterialButton
     private lateinit var showNotice: MaterialCheckBox
+    private lateinit var pidNameLine: TextView
     private lateinit var pidIdLine: TextView
     private lateinit var pidEqLine: TextView
     private var importTank = 1
@@ -419,6 +420,10 @@ class PluginActivity : AppCompatActivity() {
         col.addView(learned)
 
         col.addView(info(S("Torque Fuel Level (012F)"), S("This plugin does not write 012F. Save a one-row custom PID whose equation is the Corrected value, then import that file in Torque.")))
+        pidNameLine = TextView(this)
+        pidNameLine.textSize = 14f
+        pidNameLine.primary()
+        col.addView(pidNameLine)
         pidIdLine = TextView(this)
         pidIdLine.textSize = 14f
         pidIdLine.primary()
@@ -1478,22 +1483,24 @@ class PluginActivity : AppCompatActivity() {
     }
 
     private fun refreshPidCard() {
-        if (!::pidIdLine.isInitialized) return
+        if (!::pidIdLine.isInitialized || !::pidNameLine.isInitialized) return
+        pidNameLine.text = S("[FuelSmooth] Corrected")
         val id = pidTorqueId()
         pidIdLine.text = if (id == null) S("Corrected Torque id unknown") else S("Corrected Torque id %1\$s", id)
         pidEqLine.text = if (id == null) S("Equation unknown until Torque lists the Corrected PID") else S("Equation [%1\$s]", id)
     }
 
     /**
-     * Smoothed gauge on X, corrected percent minus smoothed percent on Y.
-     * One shared y range includes every line and 0, so a 1:1 fit lies on zero.
+     * Gauge percent on X. Gallon error is the left scale, at each hard chain's gauge midpoint.
+     * Curve and Kalman are mapped percent minus that gauge percent, on the right scale.
+     * A missing sample is a gap, not zero. The two scales share the zero line and nothing else.
      */
     private inner class FitChart(context: Context) : View(context) {
-        private val ys = Array(3) { FloatArray(101) }
-        private var yLo = -1.0
-        private var yHi = 1.0
-        private var yStep = 1.0
-        private var flat = true
+        private val curveY = FloatArray(101)
+        private val kalmanY = FloatArray(101)
+        private val errorPts = ArrayList<Pair<Double, Double>>()
+        private var gal = AxisScale(-1.0, 1.0, 1.0)
+        private var pct = AxisScale(-1.0, 1.0, 1.0)
         private val d = resources.displayMetrics.density
         private val line = Array(3) {
             Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1523,44 +1530,49 @@ class PluginActivity : AppCompatActivity() {
         }
 
         fun setLinearity(view: LinearityView?) {
-            val curves = ArrayList<(Double) -> Double>(3)
-            curves.add { x -> Curve.chartSample(view?.curve, x.toInt()) }
-            curves.add { x -> Curve.chartSample(view?.kalman, x.toInt()) }
-            curves.add { x -> Curve.chartError(view?.points, x) }
-            setCurves(curves)
-        }
-
-        fun setCurves(curves: List<(Double) -> Double>) {
-            var lo = 0.0
-            var hi = 0.0
-            for (i in ys.indices) ys[i].fill(Float.NaN)
-            for (i in curves.indices) {
-                if (i >= ys.size) break
-                val f = curves[i]
-                for (x in 0..100) {
-                    val y = f(x.toDouble())
-                    if (!y.isFinite()) continue
-                    ys[i][x] = y.toFloat()
-                    if (y < lo) lo = y
-                    if (y > hi) hi = y
+            var pctPeak = 0.0
+            for (x in 0..100) {
+                val c = Curve.chartSample(view?.curve, x)
+                if (c.isFinite()) {
+                    val r = c - x
+                    curveY[x] = r.toFloat()
+                    pctPeak = max(pctPeak, abs(r))
+                } else {
+                    curveY[x] = Float.NaN
+                }
+                val k = Curve.chartSample(view?.kalman, x)
+                if (k.isFinite()) {
+                    val r = k - x
+                    kalmanY[x] = r.toFloat()
+                    pctPeak = max(pctPeak, abs(r))
+                } else {
+                    kalmanY[x] = Float.NaN
                 }
             }
-            if (hi - lo < 1e-9) {
-                flat = true
-                yLo = -1.0
-                yHi = 1.0
-                yStep = 1.0
-            } else {
-                flat = false
-                val pad = (hi - lo) * 0.05
-                val lo0 = minOf(0.0, lo - pad)
-                val hi0 = maxOf(0.0, hi + pad)
-                yStep = chooseStep(lo0, hi0)
-                yLo = floor(lo0 / yStep + 1e-9) * yStep
-                yHi = ceil(hi0 / yStep - 1e-9) * yStep
+            errorPts.clear()
+            var galPeak = 0.0
+            val pts = view?.points
+            if (pts != null) {
+                for ((level, diff) in pts) {
+                    if (!level.isFinite() || !diff.isFinite()) continue
+                    errorPts.add(level to diff)
+                    galPeak = max(galPeak, abs(diff))
+                }
             }
+            pct = fitScale(pctPeak)
+            gal = fitScale(galPeak)
             requestLayout()
             invalidate()
+        }
+
+        /** Symmetric about 0, so a gallon and a percent point share one zero line. */
+        private fun fitScale(peak: Double): AxisScale {
+            if (peak < 1e-9) return AxisScale(-1.0, 1.0, 1.0)
+            val pad = peak * 1.05
+            val step = chooseStep(-pad, pad)
+            val hi = ceil(pad / step - 1e-9) * step
+            if (hi <= 0.0) return AxisScale(-1.0, 1.0, 1.0)
+            return AxisScale(-hi, hi, step)
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
@@ -1575,51 +1587,67 @@ class PluginActivity : AppCompatActivity() {
             val plotT = m.top
             val plotR = width - m.right
             val plotB = height - m.bottom
-            val span = (yHi - yLo).takeIf { it > 0.0 } ?: 1.0
-            fun px(x: Int) = plotL + (plotR - plotL) * x / 100f
-            fun py(y: Double) = (plotT + (plotB - plotT) * ((yHi - y) / span)).toFloat()
-            labelPaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
-            titlePaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface)
-            zero.color = labelPaint.color
-            grid.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutlineVariant)
-            for (x in X_TICKS) canvas.drawLine(px(x), plotT, px(x), plotB, grid)
-            for (y in yTicks()) canvas.drawLine(plotL, py(y), plotR, py(y), grid)
-            canvas.drawLine(plotL, py(0.0), plotR, py(0.0), zero)
-            for (i in 0..2) {
+            fun px(x: Double): Float =
+                (plotL.toDouble() + (plotR - plotL).toDouble() * (x / 100.0)).toFloat()
+            fun py(scale: AxisScale, y: Double): Float {
+                val span = (scale.hi - scale.lo).takeIf { it > 0.0 } ?: 1.0
+                return (plotT + (plotB - plotT) * ((scale.hi - y) / span)).toFloat()
+            }
+            fun drawResidual(ys: FloatArray, paint: Paint) {
                 for (x in 0 until 100) {
-                    val y0 = ys[i][x]
-                    val y1 = ys[i][x + 1]
+                    val y0 = ys[x]
+                    val y1 = ys[x + 1]
                     if (y0.isFinite() && y1.isFinite()) {
-                        canvas.drawLine(px(x), py(y0.toDouble()), px(x + 1), py(y1.toDouble()), line[i])
+                        canvas.drawLine(px(x.toDouble()), py(pct, y0.toDouble()), px(x + 1.0), py(pct, y1.toDouble()), paint)
                     }
                 }
                 val tick = 3f * d
                 for (x in 0..100) {
-                    val y = ys[i][x]
+                    val y = ys[x]
                     if (!y.isFinite()) continue
-                    val left = x > 0 && ys[i][x - 1].isFinite()
-                    val right = x < 100 && ys[i][x + 1].isFinite()
+                    val left = x > 0 && ys[x - 1].isFinite()
+                    val right = x < 100 && ys[x + 1].isFinite()
                     if (left || right) continue
-                    val cx = px(x)
-                    val cy = py(y.toDouble())
-                    canvas.drawLine(cx - tick, cy, cx + tick, cy, line[i])
+                    val cx = px(x.toDouble())
+                    val cy = py(pct, y.toDouble())
+                    canvas.drawLine(cx - tick, cy, cx + tick, cy, paint)
                 }
+            }
+            labelPaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant)
+            titlePaint.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface)
+            zero.color = labelPaint.color
+            grid.color = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOutlineVariant)
+            for (x in X_TICKS) canvas.drawLine(px(x.toDouble()), plotT, px(x.toDouble()), plotB, grid)
+            for (y in yTicks(gal)) canvas.drawLine(plotL, py(gal, y), plotR, py(gal, y), grid)
+            canvas.drawLine(plotL, py(gal, 0.0), plotR, py(gal, 0.0), zero)
+            drawResidual(curveY, line[0])
+            drawResidual(kalmanY, line[1])
+            val errTick = 3f * d
+            for ((x, y) in errorPts) {
+                val cx = px(x)
+                val cy = py(gal, y)
+                canvas.drawLine(cx - errTick, cy, cx + errTick, cy, line[2])
             }
             val half = lineHeight(labelPaint) / 2f
             val gap = 4f * d
             labelPaint.textAlign = Paint.Align.RIGHT
-            for (y in yTicks()) {
-                val base = py(y) - (labelPaint.ascent() + labelPaint.descent()) / 2f
-                canvas.drawText(yLabel(y), plotL - gap, base, labelPaint)
+            for (y in yTicks(gal)) {
+                val base = py(gal, y) - (labelPaint.ascent() + labelPaint.descent()) / 2f
+                canvas.drawText(yLabel(y, gal.step), plotL - gap, base, labelPaint)
+            }
+            labelPaint.textAlign = Paint.Align.LEFT
+            for (y in yTicks(pct)) {
+                val base = py(pct, y) - (labelPaint.ascent() + labelPaint.descent()) / 2f
+                canvas.drawText(yLabel(y, pct.step), plotR + gap, base, labelPaint)
             }
             labelPaint.textAlign = Paint.Align.CENTER
             for (x in X_TICKS) {
-                canvas.drawText(xLabel(x), px(x), plotB + half - labelPaint.ascent(), labelPaint)
+                canvas.drawText(xLabel(x), px(x.toDouble()), plotB + half - labelPaint.ascent(), labelPaint)
             }
             titlePaint.textAlign = Paint.Align.CENTER
             val xTitle = S("Smoothed %")
             canvas.drawText(xTitle, (plotL + plotR) / 2f, plotB + half + lineHeight(labelPaint) - titlePaint.ascent(), titlePaint)
-            val yTitle = S("Mapped % / error gal")
+            val yTitle = S("Error gal")
             val tw = titlePaint.measureText(yTitle)
             val cx = lineHeight(titlePaint) / 2f
             val cy = (plotT + plotB) / 2f
@@ -1627,6 +1655,13 @@ class PluginActivity : AppCompatActivity() {
             canvas.save()
             canvas.rotate(-90f, cx, cy)
             canvas.drawText(yTitle, cx - tw / 2f, cy - (titlePaint.ascent() + titlePaint.descent()) / 2f, titlePaint)
+            canvas.restore()
+            val rTitle = S("Percent points")
+            val rtw = titlePaint.measureText(rTitle)
+            val rcx = width - lineHeight(titlePaint) / 2f
+            canvas.save()
+            canvas.rotate(90f, rcx, cy)
+            canvas.drawText(rTitle, rcx - rtw / 2f, cy - (titlePaint.ascent() + titlePaint.descent()) / 2f, titlePaint)
             canvas.restore()
             val names = arrayOf(
                 S("Curve"),
@@ -1647,29 +1682,40 @@ class PluginActivity : AppCompatActivity() {
 
         private fun plotHeight(): Float {
             val base = 150f * d
-            return max(base, titlePaint.measureText(S("Mapped % / error gal")))
+            return max(base, max(titlePaint.measureText(S("Error gal")), titlePaint.measureText(S("Percent points"))))
         }
 
         private fun margins(): Box {
             val gap = 4f * d
-            var yW = 0f
-            for (y in yTicks()) yW = max(yW, labelPaint.measureText(yLabel(y)))
+            var galW = 0f
+            for (y in yTicks(gal)) galW = max(galW, labelPaint.measureText(yLabel(y, gal.step)))
+            var pctW = 0f
+            for (y in yTicks(pct)) pctW = max(pctW, labelPaint.measureText(yLabel(y, pct.step)))
             val half = lineHeight(labelPaint) / 2f
-            val left = yW + gap + lineHeight(titlePaint)
-            val right = labelPaint.measureText(xLabel(100)) / 2f
+            val left = galW + gap + lineHeight(titlePaint)
+            val xHalf = labelPaint.measureText(xLabel(100)) / 2f
+            val right = max(xHalf, gap + pctW) + gap + lineHeight(titlePaint)
             val top = lineHeight(labelPaint) + half
             val bottom = half + lineHeight(labelPaint) + lineHeight(titlePaint)
             return Box(left, top, right, bottom)
         }
 
-        private fun yTicks(): List<Double> {
-            if (flat) return listOf(-1.0, 0.0, 1.0)
-            val n = ((yHi - yLo) / yStep).roundToInt().coerceAtLeast(1)
-            return List(n + 1) { i -> yLo + i * yStep }
+        private fun yTicks(scale: AxisScale): List<Double> {
+            if (scale.step <= 0.0) return listOf(0.0)
+            val start = ceil(scale.lo / scale.step - 1e-9) * scale.step
+            val out = ArrayList<Double>()
+            var y = start
+            var guard = 0
+            while (y <= scale.hi + scale.step * 1e-6 && guard++ < 16) {
+                out.add(y)
+                y += scale.step
+            }
+            if (out.isEmpty()) return listOf(0.0)
+            return out
         }
 
-        private fun yLabel(v: Double): String {
-            val dec = decimals(yStep)
+        private fun yLabel(v: Double, step: Double): String {
+            val dec = decimals(step)
             val eps = 0.5 * 10.0.pow(-dec)
             val shown = if (abs(v) < eps) 0.0 else v
             val body = formatNum(abs(shown), dec)
@@ -1740,6 +1786,8 @@ class PluginActivity : AppCompatActivity() {
     }
 
     private class Box(val left: Float, val top: Float, val right: Float, val bottom: Float)
+
+    private data class AxisScale(val lo: Double, val hi: Double, val step: Double)
 
     private data class ExtraCard(
         val id: Int,
