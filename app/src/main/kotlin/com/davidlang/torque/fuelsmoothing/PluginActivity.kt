@@ -1522,34 +1522,27 @@ class PluginActivity : AppCompatActivity() {
             )
         }
 
-        private fun sampleAt(a: DoubleArray?, x: Int): Double =
-            if (a != null && x in a.indices && a[x].isFinite()) a[x] else 0.0
-
         fun setLinearity(view: LinearityView?) {
             val curves = ArrayList<(Double) -> Double>(3)
-            val curve = view?.curve
-            val kal = view?.kalman
-            curves.add { x -> sampleAt(curve, x.toInt()) }
-            curves.add { x -> sampleAt(kal, x.toInt()) }
-            curves.add { x ->
-                val pts = view?.points ?: return@add 0.0
-                val hit = pts.minByOrNull { abs(it.first - x) }
-                if (hit == null || abs(hit.first - x) > 2.0) 0.0 else hit.second
-            }
+            curves.add { x -> Curve.chartSample(view?.curve, x.toInt()) }
+            curves.add { x -> Curve.chartSample(view?.kalman, x.toInt()) }
+            curves.add { x -> Curve.chartError(view?.points, x) }
             setCurves(curves)
         }
 
         fun setCurves(curves: List<(Double) -> Double>) {
             var lo = 0.0
             var hi = 0.0
+            for (i in ys.indices) ys[i].fill(Float.NaN)
             for (i in curves.indices) {
+                if (i >= ys.size) break
                 val f = curves[i]
                 for (x in 0..100) {
                     val y = f(x.toDouble())
-                    val v = if (y.isFinite()) y else 0.0
-                    ys[i][x] = v.toFloat()
-                    if (v < lo) lo = v
-                    if (v > hi) hi = v
+                    if (!y.isFinite()) continue
+                    ys[i][x] = y.toFloat()
+                    if (y < lo) lo = y
+                    if (y > hi) hi = y
                 }
             }
             if (hi - lo < 1e-9) {
@@ -1593,7 +1586,24 @@ class PluginActivity : AppCompatActivity() {
             for (y in yTicks()) canvas.drawLine(plotL, py(y), plotR, py(y), grid)
             canvas.drawLine(plotL, py(0.0), plotR, py(0.0), zero)
             for (i in 0..2) {
-                for (x in 0 until 100) canvas.drawLine(px(x), py(ys[i][x].toDouble()), px(x + 1), py(ys[i][x + 1].toDouble()), line[i])
+                for (x in 0 until 100) {
+                    val y0 = ys[i][x]
+                    val y1 = ys[i][x + 1]
+                    if (y0.isFinite() && y1.isFinite()) {
+                        canvas.drawLine(px(x), py(y0.toDouble()), px(x + 1), py(y1.toDouble()), line[i])
+                    }
+                }
+                val tick = 3f * d
+                for (x in 0..100) {
+                    val y = ys[i][x]
+                    if (!y.isFinite()) continue
+                    val left = x > 0 && ys[i][x - 1].isFinite()
+                    val right = x < 100 && ys[i][x + 1].isFinite()
+                    if (left || right) continue
+                    val cx = px(x)
+                    val cy = py(y.toDouble())
+                    canvas.drawLine(cx - tick, cy, cx + tick, cy, line[i])
+                }
             }
             val half = lineHeight(labelPaint) / 2f
             val gap = 4f * d

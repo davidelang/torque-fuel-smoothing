@@ -187,20 +187,22 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
     /**
      * After a Kalman run inside the rollup. A saved publishable fit replaces the curve only when
      * Auto-tune is already on. Turning Auto-tune on does not call this.
+     * A run that writes no model still refreshes tank-est.json, linearity.json, and the shadow log.
+     * The chart keeps the model already on disk; it does not invent a fit.
      */
     fun onKalmanRun(dir: File, run: Kalman.FitRun) {
-        val attempted = run.attempted ?: return
+        val attempted = run.attempted
         val before = ensure(dir)
         val auto = autoTuneOn(dir)
         val publishable = Kalman.publishable(attempted)
         val decision = when {
-            !run.saved -> "held:not-saved"
+            attempted == null || !run.saved -> "held:not-saved"
             !publishable -> "held:not-publishable"
             !auto -> "held:auto-tune-off"
             else -> "promoted"
         }
         var active = before
-        if (decision == "promoted") {
+        if (decision == "promoted" && attempted != null) {
             val next = fromKalman(attempted, System.currentTimeMillis(), profileIdOf(dir), fuelSourceOf(dir))
             if (next != null) active = replace(dir, next, turnOff = false)
         }
@@ -208,9 +210,21 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         val chains = BurnChains.load(dir)
         val est = estimate(active, disk, chains)
         writeEst(dir, est)
-        val chartModel = attempted
+        val chartModel = attempted ?: disk
         writeLinearity(dir, active, chartModel, chains, est)
-        appendShadow(dir, attempted, publishable, distance(before, attempted), auto, est, decision)
+        val dist = if (attempted == null) Double.NaN else distance(before, attempted)
+        appendShadow(dir, attempted, publishable, dist, auto, est, decision)
+    }
+
+    /** A missing sample is not a 0% map. A stored 0 stays 0. */
+    fun chartSample(samples: DoubleArray?, x: Int): Double =
+        if (samples != null && x in samples.indices && samples[x].isFinite()) samples[x] else Double.NaN
+
+    /** No error point within 2 gauge points of [x] is a gap, not 0 gal. A stored 0 stays 0. */
+    fun chartError(points: List<Pair<Double, Double>>?, x: Double): Double {
+        val hit = points?.minByOrNull { abs(it.first - x) } ?: return Double.NaN
+        if (abs(hit.first - x) > 2.0 || !hit.second.isFinite()) return Double.NaN
+        return hit.second
     }
 
     fun estimate(curve: FuelCurve, kalman: Kalman.Model?, chains: List<BurnChains.Chain>): TankEst {
@@ -431,7 +445,7 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
 
     private fun appendShadow(
         dir: File,
-        attempted: Kalman.Model,
+        attempted: Kalman.Model?,
         publishable: Boolean,
         distance: Double,
         auto: Boolean,
@@ -441,10 +455,12 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         val o = JSONObject()
             .put("t", System.currentTimeMillis())
             .put("version", "kalman-v5")
-            .put("g98", attempted.g98)
-            .put("sd98", attempted.sd98)
-            .put("complete", attempted.complete)
-            .put("publishable", publishable)
+        if (attempted == null) {
+            o.put("g98", JSONObject.NULL).put("sd98", JSONObject.NULL).put("complete", JSONObject.NULL)
+        } else {
+            o.put("g98", attempted.g98).put("sd98", attempted.sd98).put("complete", attempted.complete)
+        }
+        o.put("publishable", publishable)
             .put("distance", if (distance.isFinite()) distance else JSONObject.NULL)
             .put("autoTune", if (auto) "on" else "off")
             .put("tankEstGal", if (est.gal != null && est.gal.isFinite()) est.gal else JSONObject.NULL)
