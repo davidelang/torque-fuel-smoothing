@@ -201,16 +201,16 @@ class DataTransferTest {
         val root = tmp()
         val data = File(root, "data").apply { mkdirs() }
         File(data, "files/profiles/default").mkdirs()
-        File(data, "files/profiles/default/pieces.jsonl").writeBytes(bytes("old-pieces\n"))
+        File(data, "files/profiles/default/chains.json").writeBytes(bytes("old-chains\n"))
         File(data, "shared_prefs").mkdirs()
         val pieces = bytes("NOT-A-REAL-PIECE-LINE\n")
         val tar = tarOf(
-            "files/profiles/default/pieces.jsonl" to pieces,
+            "files/profiles/default/chains.json" to pieces,
             "files/profiles/default/analysis.version" to bytes("4"),
             "shared_prefs/p.xml" to bytes("p"),
         )
         importTar(data, tar, File(root, "last-import.json"))
-        val onDisk = File(data, "files/profiles/default/pieces.jsonl")
+        val onDisk = File(data, "files/profiles/default/chains.json")
         assertTrue(onDisk.isFile)
         assertTrue(onDisk.readBytes().contentEquals(pieces))
         assertEquals("4", File(data, "files/profiles/default/analysis.version").readText())

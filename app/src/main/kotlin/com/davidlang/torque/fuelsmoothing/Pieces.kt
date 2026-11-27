@@ -1,6 +1,5 @@
 package com.davidlang.torque.fuelsmoothing
 
-import java.io.File
 import java.util.TreeSet
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -31,10 +30,9 @@ internal enum class EndpointMethod {
 
 /**
  * Piece cutter. A part is today's fill cut; a piece is at most [MAX_SPAN] gauge points inside a part.
- * ChunkFit, BandFit, and Kalman keep their own fits. Stored rows use [ENDPOINT].
+ * Kalman keeps its own fit. Stored rows use [ENDPOINT].
  */
 internal object Pieces {
-    const val FILE = "pieces.jsonl"
     const val V_MIN_KMH = 30.0
     const val A_WIN = 5
     const val A_MAX = 0.5
@@ -48,6 +46,8 @@ internal object Pieces {
     const val END_WIN_S = 60.0
     const val RHO_FALLBACK = 0.3
     const val SE_TARGET = 0.7
+    private const val FILL_JUMP = 10.0
+    private const val FLOW_REL = 0.25
     const val FIT_WEAK = true
     val ENDPOINT = EndpointMethod.PIECE_FIT
     const val ANALYSIS_VERSION = 5
@@ -199,51 +199,6 @@ internal object Pieces {
         return partsOut to piecesOut
     }
 
-    /** Rewrites pieces.jsonl whole. Returns the number of stored parts. */
-    fun store(dir: File, sessions: List<FuelSession>, openName: String? = null): Int {
-        dir.mkdirs()
-        val (ps, pcs) = cut(sessions, openName, ENDPOINT)
-        val sb = StringBuilder()
-        for (p in ps) {
-            sb.append(partLine(p))
-            for (c in pcs) if (c.part == p.key) sb.append(pieceLine(c))
-        }
-        AtomicFile.write(File(dir, FILE), sb.toString())
-        return ps.size
-    }
-
-    /** Every part line and every piece line. Non-finite numbers come back as NaN. */
-    fun load(dir: File): Pair<List<Part>, List<Piece>> {
-        val f = File(dir, FILE)
-        val ps = ArrayList<Part>()
-        val pcs = ArrayList<Piece>()
-        if (!f.isFile) return ps to pcs
-        f.forEachLine { line ->
-            if (line.isBlank()) return@forEachLine
-            val key = str(line, "key") ?: return@forEachLine
-            when (str(line, "type")) {
-                "part" -> ps.add(
-                    Part(
-                        key, num(line, "t0"), num(line, "t1"), num(line, "Fstart"), num(line, "fuel"),
-                        flag(line, "fillAtStart"), intNum(line, "nb"), num(line, "sigma"), num(line, "tau"),
-                        num(line, "rho"), null, 0, 0,
-                    ),
-                )
-                "piece" -> pcs.add(
-                    Piece(
-                        key, str(line, "part") ?: throw IllegalStateException("pieces.jsonl piece $key missing part"),
-                        num(line, "t0"), num(line, "t1"), num(line, "F0"), num(line, "F1"),
-                        num(line, "Ls"), num(line, "Le"), num(line, "seS"), num(line, "seE"),
-                        intNum(line, "nS"), intNum(line, "nE"), num(line, "dF"), num(line, "gapFrac"),
-                        flag(line, "weak"), flag(line, "overSpan"), methodOf(line),
-                        null, -1, -1, Double.NaN, Double.NaN,
-                    ),
-                )
-            }
-        }
-        return ps to pcs
-    }
-
     fun endpoint(piece: Piece, side: Side, method: EndpointMethod): End {
         val s = piece.session ?: throw IllegalStateException("endpoint needs a live piece (${piece.key})")
         if (!piece.sigma.isFinite() || !piece.tau.isFinite()) {
@@ -297,40 +252,7 @@ internal object Pieces {
 
     private const val BLOCK_GAP_S = 10.0
 
-    /** Today's ChunkFit.epochs, grouped by [Piece.part] (several pieces share one part). */
-    fun epochs(ps: List<Part>, pieces: List<Piece>): Pair<List<DoubleArray>, List<DoubleArray>> {
-        val by = pieces.groupBy { it.part }
-        class Ep(val fill: Boolean, val pts: MutableList<DoubleArray> = ArrayList())
-        val eps = ArrayList<Ep>()
-        var cur: Ep? = null
-        var off = 0.0
-        for (d in ps.sortedBy { it.t0 }) {
-            if (cur == null || d.fillAtStart) {
-                cur = Ep(d.fillAtStart)
-                eps.add(cur)
-                off = 0.0
-            }
-            for (c in by[d.key].orEmpty()) {
-                cur.pts.add(doubleArrayOf(c.t0, c.ls, off + c.f0 - d.fStart))
-                cur.pts.add(doubleArrayOf(c.t1, c.le, off + c.f1 - d.fStart))
-            }
-            off += d.fuel
-        }
-        val cons = ArrayList<DoubleArray>()
-        val plats = ArrayList<DoubleArray>()
-        for (e in eps) {
-            val pts = e.pts.filter { it[1] > FuelV2.L_LO && it[1] < FuelV2.L_HI }
-                .sortedWith(compareBy<DoubleArray>({ it[0] }, { it[1] }, { it[2] }))
-            if (pts.isEmpty()) continue
-            val a = pts[0]
-            val b = pts.minWith(compareBy<DoubleArray>({ it[1] }, { it[0] }))
-            if (a[1] - b[1] >= ChunkFit.CONS_MIN_SPAN && b[2] > a[2]) cons.add(doubleArrayOf(a[1], b[1], b[2] - a[2]))
-            if (e.fill) plats.add(doubleArrayOf(a[1], a[2]))
-        }
-        return cons to plats
-    }
-
-    // ---------------- parts (today's ChunkFit.prep / parts) ----------------
+    // ---------------- parts ----------------
 
     private class Work(
         val key: String,
@@ -383,7 +305,7 @@ internal object Pieces {
             if (mx < 1.0) {
                 val a = finiteMed((i - 60 until i).map { l[it] })
                 val b = finiteMed((i until i + 60).map { l[it] })
-                if (a.isFinite() && b.isFinite() && b - a >= ChunkFit.FILL_JUMP) {
+                if (a.isFinite() && b.isFinite() && b - a >= FILL_JUMP) {
                     cut.add(i)
                     break
                 }
@@ -403,9 +325,9 @@ internal object Pieces {
         for ((si, s) in sessions.withIndex()) {
             val pr = preps[si]
             val first = pr.first
-            val between = prevEnd.isFinite() && first.isFinite() && first - prevEnd >= ChunkFit.FILL_JUMP
+            val between = prevEnd.isFinite() && first.isFinite() && first - prevEnd >= FILL_JUMP
             val g = pr.gph
-            val dropout = g != null && g < ChunkFit.FLOW_REL * ref
+            val dropout = g != null && g < FLOW_REL * ref
             val cuts = pr.cuts
             for (p in 0 until cuts.size - 1) {
                 val a = cuts[p]
@@ -723,50 +645,5 @@ internal object Pieces {
             out[i] = s * scale
         }
         return out
-    }
-
-    private fun d(x: Double) = if (x.isFinite()) x.toString() else "null"
-
-    private fun partLine(p: Part): String =
-        "{\"type\":\"part\",\"v\":$ANALYSIS_VERSION,\"key\":\"${p.key}\",\"t0\":${d(p.t0)},\"t1\":${d(p.t1)}," +
-            "\"Fstart\":${d(p.fStart)},\"fuel\":${d(p.fuel)},\"fillAtStart\":${p.fillAtStart},\"nb\":${p.nb}," +
-            "\"sigma\":${d(p.sigma)},\"tau\":${d(p.tau)},\"rho\":${d(p.rho)}}\n"
-
-    private fun pieceLine(c: Piece): String =
-        "{\"type\":\"piece\",\"v\":$ANALYSIS_VERSION,\"key\":\"${c.key}\",\"part\":\"${c.part}\"," +
-            "\"t0\":${d(c.t0)},\"t1\":${d(c.t1)},\"F0\":${d(c.f0)},\"F1\":${d(c.f1)},\"Ls\":${d(c.ls)},\"Le\":${d(c.le)}," +
-            "\"seS\":${d(c.seS)},\"seE\":${d(c.seE)},\"nS\":${c.nS},\"nE\":${c.nE},\"dF\":${d(c.dF)},\"gapFrac\":${d(c.gapFrac)}," +
-            "\"weak\":${c.weak},\"overSpan\":${c.overSpan},\"method\":\"${c.method.name}\"}\n"
-
-    private fun num(line: String, k: String): Double {
-        val m = Regex("\"$k\":\\s*(-?[0-9.eE+-]+|null)").find(line)
-            ?: throw IllegalStateException("pieces.jsonl missing $k")
-        val g = m.groupValues[1]
-        if (g == "null") return Double.NaN
-        return g.toDoubleOrNull() ?: throw IllegalStateException("pieces.jsonl bad $k ($g)")
-    }
-
-    private fun intNum(line: String, k: String): Int {
-        val v = num(line, k)
-        if (!v.isFinite()) throw IllegalStateException("pieces.jsonl non-finite $k")
-        return v.toInt()
-    }
-
-    private fun flag(line: String, k: String): Boolean {
-        if (line.contains("\"$k\":true")) return true
-        if (line.contains("\"$k\":false")) return false
-        throw IllegalStateException("pieces.jsonl missing $k")
-    }
-
-    private fun str(s: String, k: String): String? =
-        Regex("\"$k\":\"((?:[^\"\\\\]|\\\\.)*)\"").find(s)?.groupValues?.get(1)
-
-    private fun methodOf(line: String): EndpointMethod {
-        val name = str(line, "method") ?: throw IllegalStateException("pieces.jsonl piece missing method")
-        return try {
-            EndpointMethod.valueOf(name)
-        } catch (e: IllegalArgumentException) {
-            throw IllegalStateException("pieces.jsonl unknown method $name")
-        }
     }
 }

@@ -151,6 +151,11 @@ internal object FuelDetect {
     fun store(root: File, pid: String, id: String, confirmed: Boolean) {
         val src = if (id.isBlank() || id == NONE) NONE else id
         val (storedId, storedConfirmed) = load(root, pid)
+        val oldReal = storedId.isNotBlank() && storedId != NONE
+        val newReal = src != NONE && confirmed
+        if (oldReal && newReal && src != storedId) {
+            Curve.loadLinear(ProfileStore.tankDir(root, pid, 1))
+        }
         val sameConfirmed = src == storedId && storedConfirmed && src != NONE
         val flag = if (sameConfirmed) true else src != NONE && confirmed
         ProfileStore.setProfileField(root, pid, "fuelSource", src)

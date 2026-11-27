@@ -78,6 +78,9 @@ internal object Kalman {
         fun v(level: Double): Double = gallons(g, level)
     }
 
+    /** One fit attempt. [saved] is false when the run kept the previous model (stop or stall) or wrote nothing. */
+    class FitRun(val saved: Boolean, val attempted: Model?)
+
     /** Publish bar for the profile tank guess and the settings line. Gauge and TankKal do not use it. */
     fun publishable(m: Model?): Boolean =
         m != null && m.complete && m.sd98 <= PUBLISH_SD && m.g98.isFinite() && m.g98 > 0.0
@@ -113,7 +116,7 @@ internal object Kalman {
      * Refit from stored captures. Fill breaks use the fixed FuelMath.ANALYSIS_JUMP_PCT (no setting); breaks are found
      * from the levels themselves, a live fill flag only adds one. An empty session list does not fit.
      */
-    fun update(dir: File, sessions: List<FuelSession>, openName: String? = null): State? {
+    fun update(dir: File, sessions: List<FuelSession>, openName: String? = null): FitRun {
         val jumpPct = FuelMath.ANALYSIS_JUMP_PCT
         return try {
             val prevModel = loadModel(dir)
@@ -121,13 +124,13 @@ internal object Kalman {
             slopeFlat = if (slopeG == null) flatGpp(sessions) else Double.NaN
             loadNative()
             quarantineState(dir)
-            if (sessions.isEmpty()) return load(dir)
+            if (sessions.isEmpty()) return FitRun(false, null)
             fitName = sessions.last().name
             val saved = load(dir)
             val (parts, _) = Pieces.cut(sessions, openName)
-            if (parts.isEmpty()) return saved
+            if (parts.isEmpty()) return FitRun(false, null)
             val assembled = assemble(parts, jumpPct, null, null)
-            if (assembled.skippedAll) return saved
+            if (assembled.skippedAll) return FitRun(false, null)
             val built = assembled.built
             if (built.segs.isEmpty()) throw IllegalStateException("no fit segments on $fitName")
             val out = nativeSolve(0, built, saved)
@@ -147,6 +150,7 @@ internal object Kalman {
                 got,
             )
             val complete = built.breaks >= 2
+            val attempted = Model(out.g.copyOf(), out.g98, out.sd98, complete)
             if (!keep) {
                 save(dir, state)
                 val modelFile = File(dir, MODEL)
@@ -164,10 +168,10 @@ internal object Kalman {
                         "breaks=${built.breaks} iter=${out.iters} ms=${out.ms} stop=${out.stop}$held",
                 )
             }
-            if (keep) saved else state
+            FitRun(!keep, attempted)
         } catch (e: Exception) {
             warn("kalman update failed; keeping $STATE: ${e.message}")
-            load(dir)
+            FitRun(false, null)
         }
     }
 

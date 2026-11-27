@@ -13,12 +13,11 @@ Quick start
 3. Allow notifications, and set battery use to Unrestricted so Torque can start this plugin in the background.
 4. In Torque, select the vehicle profile for the car you are driving. Data is kept per Torque profile and checked against the vehicle's VIN/ECU identity.
 5. On a new profile the fuel source is detected when you connect; if asked, compare it with your dash gauge and tap Confirm. Confirm is on the setup page and in the notification. You can also pick it below.
-6. Tank size is the starting size for the Chunk fit until it learns its own. The plugin never changes it; each fit's learned size is shown below it.
-7. In Torque, add gauges for [FuelSmooth] Smoothed Fuel Level and each fit's Corrected %, Remaining, DTE and Tank size. DTE is Remaining times Torque's long-term mpg. A notice during a refit says that fit reads 1:1 until its refit finishes.
-8. Feed fuel level back to Torque: Off, Smoothed, or Corrected from the Chunk, Band or Kalman fit onto your 012F gauge.
-9. Fuel is counted only while the engine runs. The plugin runs only while Torque is connected to the ECU.
-10. Keep driving and filling up; accuracy builds over several partial tanks. If a Wrong vehicle profile? notification appears, choose what to do with that drive.
-11. All data stays on this phone. No GPS or location is recorded.
+6. One curve drives the gauge. Auto-tune lets a new publishable Kalman fit replace that curve. Load linear curve replaces it and turns Auto-tune off. Tank Est is a display of size, not the gauge.
+7. In Torque, add gauges for [FuelSmooth] Smoothed Fuel Level, [FuelSmooth] Corrected, and [FuelSmooth] Tank Est. The plugin does not publish remaining fuel or DTE, and it does not write 012F. Use the 012F card to save a custom PID that reads Corrected.
+8. Fuel is counted only while the engine runs. The plugin runs only while Torque is connected to the ECU.
+9. Keep driving and filling up. If the plugin cannot tell which vehicle this is, it asks in a notification and on this page; choose what to do with that drive.
+10. All data stays on this phone. No GPS or location is recorded. Export copies this vehicle's files for you to share.
 
 [Full manual (online)] → https://fuel-smoothing.lang.hm/manual/ (the full manual is published there)
 

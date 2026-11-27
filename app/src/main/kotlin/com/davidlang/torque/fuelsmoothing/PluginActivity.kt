@@ -24,7 +24,9 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.SwitchCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -36,6 +38,7 @@ import com.google.android.material.color.MaterialColors
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.google.android.material.textfield.TextInputEditText
 import com.google.android.material.textfield.TextInputLayout
+import java.io.File
 import java.text.DecimalFormatSymbols
 import java.util.Locale
 import kotlin.math.abs
@@ -56,7 +59,6 @@ import com.android.billingclient.api.ProductDetails
 import com.android.billingclient.api.Purchase
 import com.android.billingclient.api.QueryProductDetailsParams
 import com.android.billingclient.api.QueryPurchasesParams
-import java.io.File
 
 class PluginActivity : AppCompatActivity() {
     private lateinit var sourceSpinner: Spinner
@@ -67,14 +69,65 @@ class PluginActivity : AppCompatActivity() {
     private lateinit var lowTau: TextInputEditText
     private lateinit var lowNoise: TextInputEditText
     private lateinit var live: TextView
-    private lateinit var sizeChunk: TextView
-    private lateinit var sizeBand: TextView
-    private lateinit var sizeKalman: TextView
+    private lateinit var curveSummary: TextView
+    private lateinit var tankEstLine: TextView
+    private lateinit var autoTune: SwitchCompat
     private lateinit var fitChart: FitChart
     private lateinit var extrasCol: LinearLayout
     private lateinit var addBtn: MaterialButton
     private lateinit var showNotice: MaterialCheckBox
-    private lateinit var feed012f: Spinner
+    private lateinit var pidIdLine: TextView
+    private lateinit var pidEqLine: TextView
+    private var importTank = 1
+    private val exportZip = registerForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri == null || !editProfileExists()) return@registerForActivityResult
+        val stage = File(cacheDir, "curve-export")
+        stage.deleteRecursively()
+        val profileDir = ProfileStore.profileDir(filesDir, editProfileId)
+        ProfileStore.DataLock.lock()
+        try {
+            Curve.exportVehicle(profileDir, stage, PluginService.exportOpenCaps())
+        } finally {
+            ProfileStore.DataLock.unlock()
+        }
+        contentResolver.openOutputStream(uri)?.use { Curve.zip(stage, it) }
+        stage.deleteRecursively()
+    }
+    private val importDoc = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null || !editProfileExists()) return@registerForActivityResult
+        val text = contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return@registerForActivityResult
+        val curve = Curve.parse(text)
+        if (curve == null) {
+            MaterialAlertDialogBuilder(this).setMessage(S("That file is not a usable curve.")).setPositiveButton(S("OK"), null).show()
+            return@registerForActivityResult
+        }
+        val vehicle = ProfileStore.profileField(filesDir, editProfileId, "name")
+        val source = if (importTank <= 1) FuelDetect.load(filesDir, editProfileId).first
+            else FixFuelPrefs.load(this, editProfileId, migrateLegacy = false).extra(importTank)?.sourceId
+        val warn = Curve.importWarning(curve, vehicle, source)
+        val body = StringBuilder()
+        body.append(S("Kind %1\$s", curve.kind)).append('\n')
+        body.append(S("Usable %1\$s", galText(curve.usableGal))).append('\n')
+        body.append(S("Max %1\$.0f%%", Curve.maxPercent(curve))).append('\n')
+        body.append(S("Above 100%% %1\$s", galText(curve.aboveMaxReliableGal))).append('\n')
+        body.append(S("Reserve %1\$s", galText(curve.reserveGal))).append('\n')
+        body.append(S("Low-smooth trigger %1\$s", curve.lowSmoothTriggerIn?.let { S("%1\$.0f%%", it) } ?: S("not set")))
+        if (warn != null) body.append('\n').append(S("Different from this vehicle: %1\$s", warn))
+        MaterialAlertDialogBuilder(this)
+            .setTitle(S("Import"))
+            .setMessage(body.toString())
+            .setPositiveButton(S("Import")) { _, _ ->
+                Curve.load(ProfileStore.tankDir(filesDir, editProfileId, importTank), curve)
+                loadIntoForm()
+            }
+            .setNegativeButton(S("Cancel"), null)
+            .show()
+    }
+    private val overrideCsv = registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        if (uri == null) return@registerForActivityResult
+        val id = pidTorqueId() ?: return@registerForActivityResult
+        contentResolver.openOutputStream(uri)?.use { it.write(Curve.overrideCsv(id).toByteArray(Charsets.UTF_8)) }
+    }
     private lateinit var activeSpinner: Spinner
     private lateinit var selectPid: TextInputEditText
     private lateinit var profileNameView: TextView
@@ -243,7 +296,7 @@ class PluginActivity : AppCompatActivity() {
         helpPage = LinearLayout(this)
         helpPage.orientation = LinearLayout.VERTICAL
         val help = TextView(this)
-        help.text = S("Quick start\n 1. Install Torque Pro (the paid version; Torque Lite does not support plugins) and pair your OBD-II adapter.\n 2. Enable this plugin in Torque → Settings → Plugins.\n 3. Allow notifications, and set battery use to Unrestricted so Torque can start this plugin in the background.\n 4. In Torque, select the vehicle profile for the car you are driving. Data is kept per Torque profile and checked against the vehicle's VIN/ECU identity.\n 5. On a new profile the fuel source is detected when you connect; if asked, compare it with your dash gauge and tap Confirm. Confirm is on the setup page and in the notification. You can also pick it below.\n 6. There is no tank size to enter here. Each fit learns its own size, shown under Learned tank size; until then its corrected percent reads 1:1 with the gauge. Enter your tank size in the Torque vehicle profile for Torque's own remaining fuel and DTE.\n 7. In Torque, add gauges for [FuelSmooth] Smoothed Fuel Level and each fit's Corrected % and Tank size. The plugin does not publish remaining fuel or DTE. A notice during a refit says that fit reads 1:1 until its refit finishes.\n 8. Feed fuel level back to Torque: Off, Smoothed, or Corrected from the Chunk, Band or Kalman fit onto your 012F gauge. Torque's own fuel remaining and DTE then use that level with the tank size and long-term mpg in the Torque profile.\n 9. Fuel is counted only while the engine runs. The plugin runs only while Torque is connected to the ECU.\n 10. Keep driving and filling up; accuracy builds over several partial tanks. If the plugin cannot tell which vehicle this is, it asks in a notification and on this page; choose what to do with that drive.\n 11. All data stays on this phone. No GPS or location is recorded.")
+        help.text = S("Quick start\n 1. Install Torque Pro (the paid version; Torque Lite does not support plugins) and pair your OBD-II adapter.\n 2. Enable this plugin in Torque → Settings → Plugins.\n 3. Allow notifications, and set battery use to Unrestricted so Torque can start this plugin in the background.\n 4. In Torque, select the vehicle profile for the car you are driving. Data is kept per Torque profile and checked against the vehicle's VIN/ECU identity.\n 5. On a new profile the fuel source is detected when you connect; if asked, compare it with your dash gauge and tap Confirm. Confirm is on the setup page and in the notification. You can also pick it below.\n 6. One curve drives the gauge. Auto-tune lets a new publishable Kalman fit replace that curve. Load linear curve replaces it and turns Auto-tune off. Tank Est is a display of size, not the gauge.\n 7. In Torque, add gauges for [FuelSmooth] Smoothed Fuel Level, [FuelSmooth] Corrected, and [FuelSmooth] Tank Est. The plugin does not publish remaining fuel or DTE, and it does not write 012F. Use the 012F card to save a custom PID that reads Corrected.\n 8. Fuel is counted only while the engine runs. The plugin runs only while Torque is connected to the ECU.\n 9. Keep driving and filling up. If the plugin cannot tell which vehicle this is, it asks in a notification and on this page; choose what to do with that drive.\n 10. All data stays on this phone. No GPS or location is recorded. Export copies this vehicle's files for you to share.")
         help.textSize = 14f
         help.primary()
         helpPage.addView(help)
@@ -289,6 +342,10 @@ class PluginActivity : AppCompatActivity() {
         col.addView(info(S("Make"), S("Vehicle make (e.g. Ford). Used only to choose which brand-specific fuel PIDs detection may try.")))
         vehicleMake = edit(InputType.TYPE_CLASS_TEXT)
         addField(col, vehicleMake)
+        col.addView(smallButton(S("Export")) {
+            if (!editProfileExists()) return@smallButton
+            exportZip.launch("fuel-smoothing-${editProfileId}.zip")
+        })
 
         col.addView(info(S("Fuel source"), S("Where the raw fuel level comes from. Detect (needs the ECU connected) tries the candidates read-only and asks you to confirm unless two sources agree. Confirm is on the setup page and in the notification. None = detect on the next connect.")))
         val srcRow = LinearLayout(this)
@@ -332,18 +389,48 @@ class PluginActivity : AppCompatActivity() {
         val learnedCol = LinearLayout(this)
         learnedCol.orientation = LinearLayout.VERTICAL
         learned.addView(learnedCol)
-        learnedCol.addView(info(S("Learned tank size"), S("Each fit's own learned size, reported by the plugin; there is nothing to enter. Torque's own fuel remaining and DTE use the tank size in the Torque vehicle profile.")))
-        sizeChunk = sizeLine(learnedCol, 0xFF1565C0.toInt())
-        sizeBand = sizeLine(learnedCol, 0xFF2E7D32.toInt())
-        sizeKalman = sizeLine(learnedCol, 0xFFE65100.toInt())
+        learnedCol.addView(info(S("Curve"), S("One curve maps the smoothed level to the gauge. Auto-tune replaces it only while the switch is on and only with a newly saved publishable Kalman fit. Load linear curve or Import replaces it and turns Auto-tune off.")))
+        curveSummary = TextView(this)
+        curveSummary.textSize = 14f
+        curveSummary.primary()
+        learnedCol.addView(curveSummary)
+        autoTune = SwitchCompat(this)
+        autoTune.text = S("Auto-tune")
+        learnedCol.addView(autoTune)
+        tankEstLine = TextView(this)
+        tankEstLine.textSize = 14f
+        tankEstLine.primary()
+        learnedCol.addView(tankEstLine)
         fitChart = FitChart(this)
         learnedCol.addView(fitChart)
+        val curveRow = LinearLayout(this)
+        curveRow.orientation = LinearLayout.HORIZONTAL
+        curveRow.addView(smallButton(S("Load linear curve")) {
+            if (!editProfileExists()) return@smallButton
+            Curve.loadLinear(ProfileStore.tankDir(filesDir, editProfileId, 1))
+            loadIntoForm()
+        })
+        curveRow.addView(smallButton(S("Import")) {
+            if (!editProfileExists()) return@smallButton
+            importTank = 1
+            importDoc.launch(arrayOf("application/json", "text/plain", "*/*"))
+        })
+        learnedCol.addView(curveRow)
         col.addView(learned)
 
-        col.addView(info(S("Feed fuel level back to Torque (overrides 012F)"), S("Writes a value onto Torque's stock Fuel Level (012F) so existing gauges show it: Off, Smoothed, or Corrected from the Chunk, Band or Kalman fit. A fit that is not built yet writes the smoothed level.")))
-        feed012f = Spinner(this)
-        feed012f.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, FeedMode.entries.map { S(it.label) })
-        col.addView(feed012f)
+        col.addView(info(S("Torque Fuel Level (012F)"), S("This plugin does not write 012F. Save a one-row custom PID whose equation is the Corrected value, then import that file in Torque.")))
+        pidIdLine = TextView(this)
+        pidIdLine.textSize = 14f
+        pidIdLine.primary()
+        col.addView(pidIdLine)
+        pidEqLine = TextView(this)
+        pidEqLine.textSize = 14f
+        pidEqLine.primary()
+        col.addView(pidEqLine)
+        col.addView(smallButton(S("Save 012F override")) {
+            if (pidTorqueId() == null) return@smallButton
+            overrideCsv.launch("fuelsmooth-corrected.csv")
+        })
 
         showNotice = MaterialCheckBox(this)
         showNotice.text = S("Show fuel level in notification")
@@ -464,7 +551,7 @@ class PluginActivity : AppCompatActivity() {
         sourceSpinner.onItemSelectedListener = sourceListen
         activeSpinner.onItemSelectedListener = spinListen
         showNotice.setOnCheckedChangeListener { _, _ -> if (!loading) persist() }
-        feed012f.onItemSelectedListener = spinListen
+        autoTune.setOnCheckedChangeListener { _, on -> onAutoTune(1, autoTune, on) }
 
         scroll.addView(col)
         ViewCompat.setOnApplyWindowInsetsListener(scroll) { _, insets ->
@@ -556,7 +643,8 @@ class PluginActivity : AppCompatActivity() {
         setIfBlankOrInit(lowTau, c.lowTauSec.toString())
         setIfBlankOrInit(lowNoise, c.lowNoiseMult.toString())
         showStoredInvalid(c)
-        refreshSizes(c)
+        refreshSizes()
+        refreshPidCard()
         val st = if (editingRecordingProfile()) c.sourceStatus else ""
         val lv = if (editingRecordingProfile()) FixFuelPrefs.live(this) else ""
         live.text = listOf(st, lv).filter { it.isNotBlank() }.joinToString("\n")
@@ -564,7 +652,6 @@ class PluginActivity : AppCompatActivity() {
         refreshActiveSpinner(c.activeTank)
         if (selectPid.text.toString() != c.selectPidName && !selectPid.isFocused) selectPid.setText(c.selectPidName)
         showNotice.isChecked = c.showFuelNotification
-        feed012f.setSelection(c.feed012f.ordinal)
         refreshAddBtn()
         refreshProfile()
         refreshStatus(c)
@@ -580,12 +667,7 @@ class PluginActivity : AppCompatActivity() {
         detectBtn.isEnabled = PluginService.ecuConnected && editingRecordingProfile()
         confirmBtn.isEnabled = editingRecordingProfile()
         val notice = File(filesDir, "profile-notice.txt")
-        val gap = File(ProfileStore.profileDir(filesDir, id), "gap.txt")
-        gapText.text = when {
-            editingRecordingProfile() && notice.isFile && notice.readText().isNotBlank() -> notice.readText()
-            gap.isFile -> gap.readText()
-            else -> ""
-        }
+        gapText.text = if (editingRecordingProfile() && notice.isFile) notice.readText() else ""
     }
 
     private fun syncExtraCards(extras: List<ExtraTank>) {
@@ -623,8 +705,35 @@ class PluginActivity : AppCompatActivity() {
         root.addView(label(S("Tank %1\$d custom long name (e.g. [FuelSmooth] Tank%1\$d Level)", t.id)))
         val name = edit(InputType.TYPE_CLASS_TEXT)
         addField(root, name)
+        val summary = TextView(this)
+        summary.textSize = 14f
+        summary.primary()
+        root.addView(summary)
+        val tune = SwitchCompat(this)
+        tune.text = S("Auto-tune")
+        root.addView(tune)
+        val est = TextView(this)
+        est.textSize = 14f
+        est.primary()
+        root.addView(est)
+        val chart = FitChart(this)
+        root.addView(chart)
+        val row = LinearLayout(this)
+        row.orientation = LinearLayout.HORIZONTAL
+        row.addView(smallButton(S("Load linear curve")) {
+            if (!editProfileExists()) return@smallButton
+            Curve.loadLinear(ProfileStore.tankDir(filesDir, editProfileId, t.id))
+            loadIntoForm()
+        })
+        row.addView(smallButton(S("Import")) {
+            if (!editProfileExists()) return@smallButton
+            importTank = t.id
+            importDoc.launch(arrayOf("application/json", "text/plain", "*/*"))
+        })
+        root.addView(row)
         cardView.addView(root)
-        val card = ExtraCard(t.id, cardView, source, name)
+        val card = ExtraCard(t.id, cardView, source, name, summary, tune, est, chart)
+        tune.setOnCheckedChangeListener { _, on -> onAutoTune(card.id, tune, on) }
         bindCard(card, t)
         name.addTextChangedListener(watch)
         source.onItemSelectedListener = extraSourceListen(card)
@@ -637,7 +746,13 @@ class PluginActivity : AppCompatActivity() {
         override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) {
             if (loading) return
             val src = FuelSources.catalog.getOrNull(position)?.id ?: return
-            if (src == loadedExtraSource[card.id]) return
+            val old = loadedExtraSource[card.id]
+            if (src == old) return
+            val oldReal = !old.isNullOrBlank() && old != FuelDetect.NONE
+            val newReal = src.isNotBlank() && src != FuelDetect.NONE
+            if (oldReal && newReal && editProfileExists()) {
+                Curve.loadLinear(ProfileStore.tankDir(filesDir, editProfileId, card.id))
+            }
             FixFuelPrefs.setExtraSourceId(this@PluginActivity, card.id, src)
             loadedExtraSource[card.id] = src
         }
@@ -648,6 +763,7 @@ class PluginActivity : AppCompatActivity() {
         loadedExtraSource[card.id] = t.sourceId
         card.source.setSelection(FuelSources.indexOf(t.sourceId))
         if (card.customName.text.toString() != t.customName && !card.customName.isFocused) card.customName.setText(t.customName)
+        paintCurve(card.id, card.summary, card.tune, card.est, card.chart)
     }
 
     private fun addExtra() {
@@ -802,7 +918,6 @@ class PluginActivity : AppCompatActivity() {
             activeTank = activeTankFromSpinner(),
             selectPidName = selectPid.text.toString().trim(),
             showFuelNotification = showNotice.isChecked,
-            feed012f = FeedMode.entries[feed012f.selectedItemPosition.coerceIn(0, FeedMode.entries.size - 1)],
             profileId = editProfileId,
             lowRangePct = lowPct.text.toString().trim().toDouble(),
             lowTauSec = lowTau.text.toString().trim().toDouble(),
@@ -1284,74 +1399,89 @@ class PluginActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    private fun sizeLine(parent: LinearLayout, color: Int): TextView {
-        val row = LinearLayout(this)
-        row.orientation = LinearLayout.HORIZONTAL
-        row.gravity = android.view.Gravity.CENTER_VERTICAL
-        val sw = View(this)
-        val d = resources.displayMetrics.density
-        val s = (12 * d).toInt()
-        sw.setBackgroundColor(color)
-        sw.layoutParams = LinearLayout.LayoutParams(s, s).apply { marginEnd = (8 * d).toInt() }
-        val t = TextView(this)
-        t.textSize = 14f
-        t.primary()
-        row.addView(sw)
-        row.addView(t)
-        parent.addView(row)
-        return t
+    private fun refreshSizes() {
+        if (!::curveSummary.isInitialized || !editProfileExists()) return
+        paintCurve(1, curveSummary, autoTune, tankEstLine, fitChart)
     }
 
-    /** Each fit shows only its own learned size (never an entered value). Kalman includes sd98 whenever a model is loaded. */
-    private fun refreshSizes(c: FixFuelConfig) {
-        val dir = ProfileStore.tankDir(filesDir, editProfileId, 1)
-        val chunk = ProfileStore.storedMap(dir)
-        val chunkGal = chunk?.third?.takeIf { it > 0.0 }
-        sizeChunk.text = S("Chunk: %1\$s", sizeText(chunkGal))
-        val band = BandFit.load(dir)
-        sizeBand.text = S("Band: %1\$s", sizeText(band?.second?.takeIf { it > 0.0 }))
-        val kal = Kalman.loadModel(dir)
-        sizeKalman.text = S("Kalman: %1\$s", kalmanSizeText(kal))
-        fitChart.setCurves(listOf(chunkCurve(chunk), bandCurve(band), kalmanCurve(kal)))
+    private fun paintCurve(tank: Int, summary: TextView, tune: SwitchCompat, estView: TextView, chart: FitChart) {
+        val dir = ProfileStore.tankDir(filesDir, editProfileId, tank)
+        val curve = Curve.read(dir)
+        summary.text = S("%1\$s · %2\$s", kindLabel(curve.kind), curve.version.ifBlank { S("none") })
+        val est = Curve.readEst(dir)
+        val gal = galText(est.gal)
+        estView.text = S("Tank Est %1\$s (%2\$s)", gal, methodLabel(est.method))
+        val extra = buildString {
+            curve.aboveMaxReliableGal?.let { append('\n').append(S("Above 100%% %1\$s", galText(it))) }
+            curve.reserveGal?.let { append('\n').append(S("Reserve %1\$s", galText(it))) }
+            curve.lowSmoothTriggerIn?.let { append('\n').append(S("Low-smooth trigger %1\$.0f%%", it)) }
+        }
+        if (extra.isNotEmpty()) estView.append(extra)
+        val was = loading
+        loading = true
+        tune.isChecked = Curve.autoTuneOn(dir)
+        loading = was
+        chart.setLinearity(Curve.readLinearity(dir))
     }
 
-    private fun sizeText(gal: Double?): String {
-        if (gal == null || !gal.isFinite() || gal <= 0.0) return S("no size yet")
+    private fun onAutoTune(tank: Int, tune: SwitchCompat, on: Boolean) {
+        if (loading || !editProfileExists()) return
+        val dir = ProfileStore.tankDir(filesDir, editProfileId, tank)
+        if (!on) {
+            Curve.setAutoTune(dir, false)
+            return
+        }
+        val kind = Curve.read(dir).kind
+        if (kind != Curve.KIND_EXTERNAL) {
+            Curve.setAutoTune(dir, true)
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setMessage(S("The next publishable Kalman fit can replace the loaded curve."))
+            .setPositiveButton(S("OK")) { _, _ -> Curve.setAutoTune(dir, true) }
+            .setNegativeButton(S("Cancel")) { _, _ ->
+                loading = true
+                tune.isChecked = false
+                loading = false
+            }
+            .setOnCancelListener {
+                loading = true
+                tune.isChecked = false
+                loading = false
+            }
+            .show()
+    }
+
+    private fun kindLabel(kind: String): String = when (kind) {
+        Curve.KIND_IDENTITY -> S("Linear")
+        Curve.KIND_KALMAN -> S("Kalman")
+        Curve.KIND_EXTERNAL -> S("Imported")
+        else -> kind
+    }
+
+    private fun methodLabel(method: String): String = when (method) {
+        "curve" -> S("curve")
+        "kalman" -> S("kalman")
+        "linear" -> S("linear")
+        else -> S("none")
+    }
+
+    private fun galText(gal: Double?): String {
+        if (gal == null || !gal.isFinite() || gal <= 0.0) return S("not set")
         return S("%1\$.1f gal", gal)
     }
 
-    private fun kalmanSizeText(kal: Kalman.Model?): String {
-        if (kal == null) return S("no size yet")
-        val sd = kal.sd98.takeIf { it.isFinite() }
-        val gal = kal.g98.takeIf { it.isFinite() && it > 0.0 }
-        return when {
-            gal != null && sd != null -> S("%1\$.1f ± %2\$.1f gal", gal, sd)
-            gal != null -> S("%1\$.1f gal", gal)
-            sd != null -> S("no size yet ± %1\$.1f gal", sd)
-            else -> S("no size yet")
-        }
+    private fun pidTorqueId(): String? {
+        val f = File(filesDir, Curve.CORRECTED_PID_FILE)
+        val id = if (f.isFile) f.readText().trim() else ""
+        return id.ifBlank { null }
     }
 
-    private fun chunkCurve(stored: Triple<DoubleArray, DoubleArray, Double>?): (Double) -> Double {
-        if (stored == null || !(stored.third > 0.0)) return { 0.0 }
-        val (edges, g, cap) = stored
-        return { x -> residual(x) { FuelV2.correctedPct(x, { FuelV2.vAt(it, edges, g) }, cap) } }
-    }
-
-    private fun bandCurve(band: Pair<DoubleArray, Double>?): (Double) -> Double {
-        if (band == null || !(band.second > 0.0)) return { 0.0 }
-        val (g, cap) = band
-        return { x -> residual(x) { FuelV2.correctedPct(x, { BandFit.vAt(it, g) }, cap) } }
-    }
-
-    private fun kalmanCurve(kal: Kalman.Model?): (Double) -> Double {
-        if (kal == null || !(kal.g98 > 0.0)) return { 0.0 }
-        return { x -> residual(x) { FuelV2.correctedPct(x, { kal.v(it) }, kal.g98) } }
-    }
-
-    private fun residual(x: Double, corrected: () -> Double): Double {
-        val c = corrected()
-        return if (c.isFinite()) c - x else 0.0
+    private fun refreshPidCard() {
+        if (!::pidIdLine.isInitialized) return
+        val id = pidTorqueId()
+        pidIdLine.text = if (id == null) S("Corrected Torque id unknown") else S("Corrected Torque id %1\$s", id)
+        pidEqLine.text = if (id == null) S("Equation unknown until Torque lists the Corrected PID") else S("Equation [%1\$s]", id)
     }
 
     /**
@@ -1390,6 +1520,23 @@ class PluginActivity : AppCompatActivity() {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
+        }
+
+        private fun sampleAt(a: DoubleArray?, x: Int): Double =
+            if (a != null && x in a.indices && a[x].isFinite()) a[x] else 0.0
+
+        fun setLinearity(view: LinearityView?) {
+            val curves = ArrayList<(Double) -> Double>(3)
+            val curve = view?.curve
+            val kal = view?.kalman
+            curves.add { x -> sampleAt(curve, x.toInt()) }
+            curves.add { x -> sampleAt(kal, x.toInt()) }
+            curves.add { x ->
+                val pts = view?.points ?: return@add 0.0
+                val hit = pts.minByOrNull { abs(it.first - x) }
+                if (hit == null || abs(hit.first - x) > 2.0) 0.0 else hit.second
+            }
+            setCurves(curves)
         }
 
         fun setCurves(curves: List<(Double) -> Double>) {
@@ -1462,7 +1609,7 @@ class PluginActivity : AppCompatActivity() {
             titlePaint.textAlign = Paint.Align.CENTER
             val xTitle = S("Smoothed %")
             canvas.drawText(xTitle, (plotL + plotR) / 2f, plotB + half + lineHeight(labelPaint) - titlePaint.ascent(), titlePaint)
-            val yTitle = S("Error (%)")
+            val yTitle = S("Mapped % / error gal")
             val tw = titlePaint.measureText(yTitle)
             val cx = lineHeight(titlePaint) / 2f
             val cy = (plotT + plotB) / 2f
@@ -1472,9 +1619,9 @@ class PluginActivity : AppCompatActivity() {
             canvas.drawText(yTitle, cx - tw / 2f, cy - (titlePaint.ascent() + titlePaint.descent()) / 2f, titlePaint)
             canvas.restore()
             val names = arrayOf(
-                S("Chunk"),
-                S("Band"),
+                S("Curve"),
                 S("Kalman"),
+                S("Error"),
             )
             val sample = 14f * d
             var lx = plotL
@@ -1490,7 +1637,7 @@ class PluginActivity : AppCompatActivity() {
 
         private fun plotHeight(): Float {
             val base = 150f * d
-            return max(base, titlePaint.measureText(S("Error (%)")))
+            return max(base, titlePaint.measureText(S("Mapped % / error gal")))
         }
 
         private fun margins(): Box {
@@ -1589,6 +1736,10 @@ class PluginActivity : AppCompatActivity() {
         val root: View,
         val source: Spinner,
         val customName: EditText,
+        val summary: TextView,
+        val tune: SwitchCompat,
+        val est: TextView,
+        val chart: FitChart,
     )
 
     companion object {

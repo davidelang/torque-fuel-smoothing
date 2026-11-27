@@ -11,14 +11,14 @@ Fuel sloshes when you brake, accelerate, corner or park on a slope, so raw readi
 Features:
 • Slosh rejection: the smoothed level changes slowly and ignores short swings.
 • Fuel counted only while the engine runs (RPM above 0 and a fresh, updating flow reading); stale or held values are never counted.
-• Learns your tank from fuel burned vs. gauge movement over several partial tanks. Chunk, Band and Kalman fits are refit after each drive and fill, and each publishes its own corrected percent, remaining fuel, distance to empty and tank size.
-• Tank size is the starting size for the Chunk fit until it learns its own. The plugin never changes it; each fit's learned size is shown below it.
-• Published Torque PIDs: Smoothed Fuel Level, and for each fit Corrected %, Remaining, distance to empty and tank size. Distance to empty is Remaining times Torque's long-term mpg.
-• Feed back to Torque's stock Fuel Level (012F): Off, Smoothed or Corrected (Chunk, Band or Kalman), so existing gauges show it.
+• One curve per tank maps the smoothed level to the gauge. Auto-tune can replace that curve with a new publishable Kalman fit. Load linear curve replaces it outright.
+• Tank Est shows a size (curve, Kalman, or a linear estimate from hard burn chains). It does not move the gauge. There is no tank size to enter.
+• Published Torque PIDs: Smoothed Fuel Level, Corrected, and Tank Est. Remaining fuel and distance to empty stay Torque's own.
+• Does not write Torque's stock Fuel Level (012F). The setup page can save a custom PID whose equation reads Corrected.
 • Automatic fill detection, including pump pauses.
 • Vehicle profiles tied to the Torque profile, with VIN/ECU fingerprinting: if the connected vehicle doesn't match, the drive is held aside and never learned into the wrong profile until you choose.
 • Fuel-level source detection on first connect, with a Confirm step. Sources: SAE 012F, Ford 16C1 and F42F, GM 12C5, Chrysler 21A2 and fuel level average, Toyota cluster 2129, or any Torque extra PID by name. Brand PIDs are used only when the make or VIN matches.
-• Tank size in gallons or litres; remaining fuel and distance follow Torque's units.
+• Tank Est follows Torque's volume unit (gallons or litres). Remaining fuel and distance stay Torque's own.
 • Extra tanks (auxiliary tanks), each with its own PID.
 • Polls only while Torque is connected to the ECU.
 

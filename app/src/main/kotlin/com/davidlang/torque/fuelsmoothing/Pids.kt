@@ -22,8 +22,11 @@ internal object Pids {
     const val DTE = "ff126a"
 
     const val PLUGIN_SMOOTHED = "[FuelSmooth] Smoothed Fuel Level"
-    // *_REMAINING and *_DTE (and the extra-tank remaining/dte names) are retired: never registered or written.
-    // Torque's own remaining/DTE come from the level fed onto 012F, Torque's tank size and its long-term mpg.
+    const val PLUGIN_CORRECTED = "[FuelSmooth] Corrected"
+    const val MODE_CORRECTED = "ffd01e"
+    const val PLUGIN_TANK_EST = "[FuelSmooth] Tank Est"
+    const val MODE_TANK_EST = "ffd01f"
+    // Old per-fit corrected and tank-size names, plus Remaining/DTE, are retired: never registered or written.
     const val PLUGIN_BAND_CORRECTED = "[FuelSmooth] Corrected % (band)"
     const val PLUGIN_BAND_REMAINING = "[FuelSmooth] Remaining (band)"
     const val PLUGIN_BAND_DTE = "[FuelSmooth] DTE (band)"
@@ -79,12 +82,8 @@ internal object Pids {
 
     fun tank1Outputs(): List<PluginPid> = listOf(
         PluginPid(PLUGIN_SMOOTHED, "SmFuel", MODE_SMOOTHED, PluginPidKind.PERCENT),
-        PluginPid(PLUGIN_BAND_CORRECTED, "CorrBand", MODE_BAND_CORRECTED, PluginPidKind.PERCENT),
-        PluginPid(PLUGIN_KALMAN_CORRECTED, "CorrKal", MODE_KALMAN_CORRECTED, PluginPidKind.PERCENT),
-        PluginPid(PLUGIN_CHUNK_CORRECTED, "CorrChk", MODE_CHUNK_CORRECTED, PluginPidKind.PERCENT),
-        PluginPid(PLUGIN_TANK_CHUNK, "TankChk", MODE_TANK_CHUNK, PluginPidKind.VOLUME),
-        PluginPid(PLUGIN_TANK_BAND, "TankBand", MODE_TANK_BAND, PluginPidKind.VOLUME),
-        PluginPid(PLUGIN_TANK_KALMAN, "TankKal", MODE_TANK_KALMAN, PluginPidKind.VOLUME),
+        PluginPid(PLUGIN_CORRECTED, "Corr", MODE_CORRECTED, PluginPidKind.PERCENT),
+        PluginPid(PLUGIN_TANK_EST, "TankEst", MODE_TANK_EST, PluginPidKind.VOLUME),
     )
 
     fun extraOutputs(id: Int): List<PluginPid> {
@@ -101,9 +100,11 @@ internal object Pids {
     fun output(name: String, extraIds: Iterable<Int> = emptyList()): PluginPid? =
         allOutputs(extraIds).firstOrNull { it.name == name }
 
-    /** Retired Remaining/DTE long names. Never registered or written (a write would re-create them in Torque). */
+    /** Retired long names. Never registered or written (a write would re-create them in Torque). */
     fun retiredNames(extraIds: Iterable<Int> = emptyList()): List<String> {
         val tank1 = listOf(
+            PLUGIN_BAND_CORRECTED, PLUGIN_KALMAN_CORRECTED, PLUGIN_CHUNK_CORRECTED,
+            PLUGIN_TANK_CHUNK, PLUGIN_TANK_BAND, PLUGIN_TANK_KALMAN,
             PLUGIN_BAND_REMAINING, PLUGIN_BAND_DTE,
             PLUGIN_KALMAN_REMAINING, PLUGIN_KALMAN_DTE,
             PLUGIN_CHUNK_REMAINING, PLUGIN_CHUNK_DTE,

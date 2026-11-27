@@ -372,14 +372,14 @@ internal object ProfileStore {
     }
 
     /**
-     * Rebuild chunks, drives, fills, and model.json from raw/.
+     * Rebuild the Kalman model, burn chains, and the gauge curve from raw/.
      * Does not call FuelMath.estimateUsable.
      */
     const val ROLLUP_SIG = "rollup.sig"
     private const val ROLLUP_SUMMARY = "rollup-summary.txt"
     private const val SUMMARY_MAX = 300
 
-    /** Held for the whole rollup and fillUpdate. rollupFull and reprocessAll do not lock. */
+    /** Held for the whole rollup. rollupFull and reprocessAll do not lock. Reentrant: curve promotion runs inside it. */
     val DataLock = ReentrantLock()
 
     private val ARCHIVE_PRODUCTS = arrayOf(
@@ -396,12 +396,14 @@ internal object ProfileStore {
     fun rollup(dir: File, nameplate: Double?, exclude: Set<String> = emptySet()): String {
         DataLock.lock()
         try {
+            // Before a version archive moves model-kalman.json, copy a publishable model into curve.json.
+            Curve.ensure(dir)
             val raw = File(dir, "raw")
             val files = if (raw.isDirectory) FuelV2.sessionFiles(raw, exclude) else emptyList()
             val sig = RollupCache.signature(
                 files,
-                "nameplate=$nameplate v=${ChunkFit.VERSION}/${BandFit.VERSION}/${Kalman.VERSION} a=${Pieces.ANALYSIS_VERSION} " +
-                    "chains=${BurnChains.VERSION} jump=${FuelMath.ANALYSIS_JUMP_PCT}",
+                "nameplate=$nameplate v=${Kalman.VERSION} a=${Pieces.ANALYSIS_VERSION} " +
+                    "chains=${BurnChains.VERSION} curve=${Curve.VERSION} jump=${FuelMath.ANALYSIS_JUMP_PCT}",
             )
             val sigFile = File(dir, ROLLUP_SIG)
             if (versionChanged(dir)) {
@@ -413,7 +415,7 @@ internal object ProfileStore {
                     RollupCache.clear()
                 }
             }
-            if (RollupCache.enabled && files.isNotEmpty() && sigFile.isFile && File(dir, "model.json").isFile &&
+            if (RollupCache.enabled && files.isNotEmpty() && sigFile.isFile && File(dir, Curve.FILE).isFile &&
                 File(dir, BurnChains.FILE).isFile && sigFile.readText() == sig) {
                 val stored = storedSummary(File(dir, ROLLUP_SUMMARY))
                 if (stored != null) {
@@ -477,88 +479,47 @@ internal object ProfileStore {
         }
     }
 
+    @Suppress("UNUSED_PARAMETER")
     private fun rollupFull(dir: File, nameplate: Double?, exclude: Set<String>): String {
         val raw = File(dir, "raw")
         val rawFiles = if (raw.isDirectory) FuelV2.sessionFiles(raw, exclude) else emptyList()
         val prevSig = File(dir, ROLLUP_SIG).takeIf { it.isFile }?.readText()
         val sessions = if (raw.isDirectory) FuelV2.loadSessions(raw, exclude) else emptyList()
-        val t0 = FuelV2.chooseT0(nameplate, sessions)
-        val fitted = if (sessions.isEmpty() || t0 == null) {
-            null
-        } else {
-            runCatching { FuelV2.replay(sessions, 1.0, t0) }
-                .onFailure { FsLog.w("FuelSmooth", "replay failed; keeping model-raw.json: ${it.message}") }
-                .getOrNull()
-        }
-        // A replay with zero chunks is just the prior; do not let it replace a previous raw replay.
-        val model = fitted?.takeIf { it.chunks > 0 || !File(dir, "model-raw.json").isFile }
-        // model.json is only the chunk fit. Raw replay stays in model-raw.json. No 0.95×1.07 seed file.
-        val chunkFit = chunkUpdate(dir, sessions, nameplate, fitted, null)
-        if (model != null) AtomicFile.write(File(dir, "model-raw.json"), model.json)
-        if (chunkFit != null) writeModelIfChanged(File(dir, "model.json"), chunkFit)
-        BandFit.update(dir)
-        Kalman.update(dir, sessions)
-        // Burn chains: rebuilt from the stored sessions every rollup; live fill flags are not an input.
+        // ensure already ran in rollup(), before any archive of model-kalman.json.
+        val fit = Kalman.update(dir, sessions)
         runCatching {
             val chains = BurnChains.update(dir, sessions)
             FsLog.i("FuelSmooth", "chains tank=${tankNumberOf(dir)} n=${chains.size} hard=${chains.count { it.hard }} " +
                 "maxHardGal=${chains.filter { it.hard }.maxOfOrNull { it.burnedGal }?.let { "%.1f".format(it) } ?: "na"}")
         }.onFailure { FsLog.w("FuelSmooth", "burn chains failed; keeping ${BurnChains.FILE}: ${it.message}") }
-        if (model != null) {
-            val chunksOut = File(dir, "chunks.jsonl")
-            chunksOut.writeText("")
-            val fillsOut = File(dir, "fills.jsonl")
-            fillsOut.writeText("")
-            for (s in sessions) {
-                val chunks = FuelV2.chunksSf(
-                    s,
-                    { level -> FuelV2.gpp(level, model.edges, model.g) },
-                    model.nMin,
-                    4.0 * model.sigmaQ,
-                )
-                for (c in chunks) {
-                    chunksOut.appendText(
-                        "{\"sessionId\":${jsonString(s.name)},\"group\":${c.g},\"t\":${c.t},\"F\":${c.f},\"L\":${c.l},\"n\":${c.n}}\n",
-                    )
-                }
-                if (model.fills.contains(s.name)) {
-                    fillsOut.appendText("{\"sessionId\":${jsonString(s.name)},\"t\":${s.t.first()}}\n")
-                }
-            }
-        }
-        appendLearned(dir, sessions, model)
+        Curve.onKalmanRun(dir, fit)
         val drives = File(dir, "drives.jsonl")
         if (sessions.isNotEmpty()) {
             drives.writeText("")
             for (s in sessions) {
-                val suspect = FuelV2.fuelSuspect(s, sessions)
                 val fuel = if (s.used.isEmpty()) 0.0 else s.used.last() - s.used.first()
                 drives.appendText(
                     "{\"sessionId\":${jsonString(s.name)},\"t0\":${s.t.first()},\"t1\":${s.t.last()},\"fuelGal\":$fuel," +
-                        "\"fuelSuspect\":$suspect,\"unlogged\":false}\n",
+                        "\"fuelSuspect\":false,\"unlogged\":false}\n",
                 )
             }
         } else if (!drives.isFile) {
             drives.writeText("")
         }
-        val gap = gapText(sessions, model)
-        AtomicFile.write(File(dir, "gap.txt"), gap)
-        val line = summaryLine(dir, rawFiles, prevSig, gap)
+        val line = summaryLine(dir, sessions, rawFiles, prevSig)
         AtomicFile.write(File(dir, ROLLUP_SUMMARY), line)
         return line
     }
 
     /** One line, no newline, at most [SUMMARY_MAX] characters. A missing model field is the token na. */
-    private fun summaryLine(dir: File, rawFiles: List<File>, prevSig: String?, gap: String): String {
-        val (parts, pieces) = Pieces.load(dir)
+    private fun summaryLine(dir: File, sessions: List<FuelSession>, rawFiles: List<File>, prevSig: String?): String {
+        val (parts, pieces) = Pieces.cut(sessions)
         val newN = if (prevSig == null) 0 else rawFiles.count { it.name.removeSuffix(".jsonl") !in prevSig }
         val weak = pieces.count { it.weak }
         val overSpan = pieces.count { it.overSpan }
         val line = "rollup profile=${profileIdOf(dir)} tank=${tankNumberOf(dir)} sessions=${rawFiles.size} new=$newN " +
             "parts=${parts.size} pieces=${pieces.size} weak=$weak overSpan=$overSpan " +
-            "chunkCap=${modelNum(File(dir, "model.json"), "capToZero")} " +
-            "bandCap=${modelNum(File(dir, BandFit.FILE), "capToZero")} " +
-            "kalmanTank=${modelNum(File(dir, Kalman.MODEL), "g98")} lastGapPct=${lastGapPct(gap)}"
+            "kalmanTank=${modelNum(File(dir, Kalman.MODEL), "g98")} curve=${modelNum(File(dir, Curve.FILE), "usableGal")}"
         if (line.length <= SUMMARY_MAX) return line
         FsLog.w("FuelSmooth", "rollup summary truncated from ${line.length} to $SUMMARY_MAX (${File(dir, ROLLUP_SUMMARY).path})")
         return line.take(SUMMARY_MAX)
@@ -590,149 +551,12 @@ internal object ProfileStore {
         return Regex("\"$key\":(-?[0-9.eE+-]+)").find(f.readText())?.groupValues?.get(1) ?: "na"
     }
 
-    private fun lastGapPct(gap: String): String {
-        var last: String? = null
-        for (line in gap.lineSequence()) {
-            val m = Regex("gapPct=(\\S+)").find(line) ?: continue
-            last = m.groupValues[1]
-        }
-        return last ?: "na"
-    }
-
-    /**
-     * Stores pieces.jsonl and refits model.json from those pieces. Does not write segments.jsonl.
-     * Returns model.json text, or null when no chunk group exists yet. [openName] is a session still being
-     * recorded (fill detection): only its parts completed by a fill are stored.
-     */
-    fun chunkUpdate(dir: File, sessions: List<FuelSession>, nameplate: Double?, raw: FuelModel?, openName: String?): String? {
-        return runCatching {
-            dir.mkdirs()
-            val added = Pieces.store(dir, sessions, openName)
-            val (pp, pcs) = Pieces.load(dir)
-            val (ps, ch) = ChunkFit.fromPieces(pp, pcs)
-            val r = ChunkFit.fit(ps, ch, nameplate) ?: return@runCatching null
-            val msg = "fit chunk v95=${"%.2f".format(r.v95)} cap=${"%.2f".format(r.capToZero)} chunks=${r.chunks} groups=${r.groups} " +
-                "newParts=$added active=${r.active}/${r.cons.size} | raw v95=${raw?.let { "%.2f".format(it.v95()) }} " +
-                "cap=${raw?.let { "%.2f".format(it.capToZero) }} authority=${if (r.groups > 0) "chunk" else "raw"}"
-            runCatching { FsLog.i("FuelSmooth", msg) }
-            if (r.groups > 0) ChunkFit.modelJson(r, raw, System.currentTimeMillis()) else null
-        }.onFailure { e -> runCatching { FsLog.w("FuelSmooth", "chunk fit failed; keeping model.json: ${e.message}") } }
-            .getOrNull()
-    }
-
-    /** At fill detection: store the drive parts completed by the fill and refit. Raw replay untouched. */
-    /**
-     * [openBytes]: length of the open session's file when the update was queued; only complete lines up to it
-     * are read (the recorder keeps appending meanwhile).
-     */
-    fun fillUpdate(dir: File, nameplate: Double?, openName: String?, openBytes: Long? = null): Boolean {
-        DataLock.lock()
-        try {
-            return fillUpdate0(dir, nameplate, openName, openBytes)
-        } finally {
-            RollupCache.clear()
-            DataLock.unlock()
-        }
-    }
-
-    private fun fillUpdate0(dir: File, nameplate: Double?, openName: String?, openBytes: Long?): Boolean {
-        if (versionChanged(dir)) {
-            val ex = if (openName != null) setOf(openName) else emptySet()
-            reprocessAll(dir, nameplate, ex)
-        }
-        val raw = File(dir, "raw")
-        val caps = if (openName != null && openBytes != null) mapOf(openName to openBytes) else emptyMap()
-        val sessions = if (raw.isDirectory) FuelV2.loadSessions(raw, caps = caps) else return false
-        val json = chunkUpdate(dir, sessions, nameplate, null, openName)
-        if (json != null) writeModelIfChanged(File(dir, "model.json"), json)
-        BandFit.update(dir)
-        Kalman.update(dir, sessions, openName)
-        return json != null
-    }
-
-    /** Keeps model.json (and its timestamp) unchanged when the refit gives the same result. */
-    private fun writeModelIfChanged(f: File, json: String) {
-        val strip = { x: String -> x.replace(Regex("\"timestamp\":[0-9]+"), "") }
-        if (f.isFile && strip(f.readText()) == strip(json)) return
-        if (!f.isFile) logOwnSize("chunk", f.parentFile, doubleField(json, "capToZero"))
-        AtomicFile.write(f, json)
-    }
-
-    private fun logOwnSize(fit: String, dir: File?, gal: Double?) {
-        val tank = if (dir == null) 1 else tankNumber(dir)
-        val text = if (gal != null && gal.isFinite()) java.lang.String.format(java.util.Locale.US, "%.1f", gal) else "none"
-        FsLog.i("FuelSmooth", "fit_own_size fit=$fit tank=$tank gal=$text")
-    }
-
-    fun storedMap(dir: File): Triple<DoubleArray, DoubleArray, Double>? {
-        val f = File(dir, "model.json")
-        if (!f.isFile) return null
-        val text = f.readText()
-        val edges = arrayField(text, "edges") ?: return null
-        val g = arrayField(text, "g") ?: return null
-        if (edges.size < 2 || g.isEmpty()) return null
-        val cap = doubleField(text, "capToZero") ?: return null
-        return Triple(edges, g, cap)
-    }
-
-    fun gapText(sessions: List<FuelSession>, model: FuelModel?): String {
-        if (sessions.isEmpty()) return ""
-        val b = StringBuilder()
-        var prevEnd: Double? = null
-        for (s in sessions) {
-            val start = s.sm.firstOrNull { it.isFinite() } ?: continue
-            val end = s.sm.lastOrNull { it.isFinite() } ?: continue
-            val logged = start - end
-            val gap = if (prevEnd == null) 0.0 else prevEnd - start
-            val gapGal = if (model != null && prevEnd != null) model.v(prevEnd) - model.v(start) else 0.0
-            b.append("session ").append(s.name)
-            b.append(" loggedPct=").append(logged)
-            b.append(" gapPct=").append(gap)
-            b.append(" gapGal=").append(gapGal)
-            b.append('\n')
-            prevEnd = end
-        }
-        return b.toString()
-    }
-
     /** Session ids already in the learning record. */
     fun learnedIds(f: File): Set<String> {
         if (!f.isFile) return emptySet()
         val out = HashSet<String>()
         f.forEachLine { line -> fieldString(line, "sessionId")?.let { out.add(it) } }
         return out
-    }
-
-    /**
-     * Appends one compact line per not-yet-recorded session: its chunk summaries (group, t, F, L, n),
-     * chunked with the model current at that time, plus fill flag and fuel span. Never rewrites.
-     */
-    fun appendLearned(dir: File, sessions: List<FuelSession>, m: FuelModel?) {
-        // Without a fitted model there is nothing to chunk with; those sessions are recorded next time.
-        if (sessions.isEmpty() || m == null) return
-        val f = File(dir, LEARN_FILE)
-        val have = learnedIds(f)
-        val todo = sessions.filter { it.name !in have && it.t.size >= 2 }
-        if (todo.isEmpty()) return
-        val b = StringBuilder()
-        for (s in todo) {
-            val chunks = runCatching {
-                FuelV2.chunksSf(s, { level -> FuelV2.gpp(level, m.edges, m.g) }, m.nMin, 4.0 * m.sigmaQ)
-            }.getOrDefault(emptyList())
-            b.append("{\"sessionId\":").append(jsonString(s.name))
-            b.append(",\"t0\":").append(s.t.first()).append(",\"t1\":").append(s.t.last())
-            b.append(",\"fuelGal\":").append(s.used.last() - s.used.first())
-            b.append(",\"fill\":").append(s.fill.any { it })
-            b.append(",\"chunks\":[")
-            chunks.forEachIndexed { i, c ->
-                if (i > 0) b.append(',')
-                b.append("{\"group\":").append(c.g).append(",\"t\":").append(c.t)
-                    .append(",\"F\":").append(c.f).append(",\"L\":").append(c.l).append(",\"n\":").append(c.n).append('}')
-            }
-            b.append("]}\n")
-        }
-        runCatching { f.appendText(b.toString()) }
-            .onFailure { FsLog.w("FuelSmooth", "learn append: ${it.message}") }
     }
 
     private fun convertOne(src: File, dest: File, profileId: String, tank: Int) {

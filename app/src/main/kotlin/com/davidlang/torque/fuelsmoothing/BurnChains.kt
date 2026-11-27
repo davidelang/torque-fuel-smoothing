@@ -2,6 +2,7 @@ package com.davidlang.torque.fuelsmoothing
 
 import java.io.File
 import java.util.Locale
+import org.json.JSONObject
 
 /**
  * Analysis-only burn chains (chains.json in the tank directory), rebuilt from stored sessions at every rollup.
@@ -213,5 +214,34 @@ internal object BurnChains {
         val chains = build(sessions, jumpPct)
         AtomicFile.write(File(dir, FILE), json(chains, jumpPct))
         return chains
+    }
+
+    /** Chains already on disk. Missing or unreadable file is an empty list. */
+    fun load(dir: File): List<Chain> {
+        val f = File(dir, FILE)
+        if (!f.isFile) return emptyList()
+        return runCatching {
+            val arr = JSONObject(f.readText()).optJSONArray("chains") ?: return emptyList()
+            val out = ArrayList<Chain>(arr.length())
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                out.add(
+                    Chain(
+                        startPct = c.optDouble("startPct", Double.NaN),
+                        endPct = c.optDouble("endPct", Double.NaN),
+                        burnedGal = c.optDouble("burnedGal", Double.NaN),
+                        gapPct = c.optDouble("gapPct", Double.NaN),
+                        gaps = c.optInt("gaps", 0),
+                        t0Ms = c.optLong("t0", 0L),
+                        t1Ms = c.optLong("t1", 0L),
+                        sessions = c.optInt("sessions", 0),
+                        startedBy = c.optString("startedBy", ""),
+                        endedBy = c.optString("endedBy", ""),
+                        risePct = c.optDouble("risePct", Double.NaN),
+                    ),
+                )
+            }
+            out
+        }.getOrDefault(emptyList())
     }
 }

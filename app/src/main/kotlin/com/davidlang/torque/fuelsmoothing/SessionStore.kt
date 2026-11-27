@@ -52,6 +52,9 @@ internal class SessionStore(context: Context, private val tank: Int = 1, rawDir:
 
     val isOpen: Boolean get() = file != null
 
+    /** Open session file, or null. Length is bytes already on disk; pending lines are not flushed. */
+    fun diskFile(): File? = file
+
     /**
      * True after a "gap" entry until a later sample shows fuel burned. Derived from the
      * session file itself on open, so a restart that reuses a file cannot stack gap entries.

@@ -20,7 +20,6 @@ import android.util.Log
 import org.prowl.torque.remote.ITorqueService
 import java.io.File
 import java.util.ArrayDeque
-import kotlin.math.ceil
 import kotlin.math.roundToInt
 
 internal fun identityHeader(cmd: String, protocol: String?): String =
@@ -60,14 +59,11 @@ class PluginService : Service() {
         var sinceFillUsedGal: Double = 0.0
         /** Session fuelGal at the last fill end. Open resets this with usedGal. */
         var fuelAtFillGal: Double = 0.0
-        val ledger = TankLedger()
         val stale = StaleLevelGuard()
         /** Sample time of the current tick (one [CorrectedLow] step per tick). */
         var tickMs: Long = 0L
-        /** Tank 1: burn-driven corrected level below the low range, one per corrected output. */
-        val corrChunk = CorrectedLow()
-        val corrBand = CorrectedLow()
-        val corrKal = CorrectedLow()
+        /** Tank 1: burn-driven corrected level below the low range. Extra tanks do not carry. */
+        val corrLow = CorrectedLow()
     }
 
     private val handler = Handler(Looper.getMainLooper())
@@ -162,7 +158,7 @@ class PluginService : Service() {
     private var ecuLevelName: String = ECU_FUEL_NAME
     private var ecuLevelPid: String? = null
     private var ecuFuelResolved: Boolean = false
-    private var logged012fWrite: Boolean = false
+    private var readbackArmedGen = -1
     /** Diagnostics only: last setPid result per PID name this connection (logged on first sight and on change). */
     private val setPidResults = HashMap<String, String>()
     /** Diagnostics only: bumped per connection so a pending stock-slot read-back from an old connection is dropped. */
@@ -176,12 +172,12 @@ class PluginService : Service() {
     private var sessionFlowMinUnit: String? = null
     private var polling = false
     private var lastLiveLine: String? = null
-    private val priorCache = HashMap<Int, Pair<Double?, Prior>>()
+    private val curveCache = HashMap<Int, Pair<Long, FuelCurve>>()
     @Volatile private var prefsDirty = true
     private val prefsListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key != FixFuelPrefs.KEY_LIVE) {
             prefsDirty = true
-            priorCache.clear()
+            curveCache.clear()
         }
     }
     private var detectQueue: ArrayDeque<SourceProbe.Planned>? = null
@@ -402,9 +398,7 @@ class PluginService : Service() {
         FsLog.verbose = getSharedPreferences(FixFuelPrefs.PREFS, MODE_PRIVATE).getBoolean(FsLog.KEY_VERBOSE, false)
         prefsDirty = false
         profileId = ProfileStore.activeId(filesDir)
-        priorCache.clear()
-        bandCache = null
-        kalCache = null
+        curveCache.clear()
         loadLevelScale()
         tanks.clear()
         tanks[1] = makeRuntime(1)
@@ -634,7 +628,7 @@ class PluginService : Service() {
         cfg = recordingConfig()
         FsLog.verbose = getSharedPreferences(FixFuelPrefs.PREFS, MODE_PRIVATE).getBoolean(FsLog.KEY_VERBOSE, false)
         prefsDirty = false
-        priorCache.clear()
+        curveCache.clear()
         ensureRuntimes()
         lastActive = resolveStoredActive()
         resolvePids()
@@ -704,7 +698,32 @@ class PluginService : Service() {
         ecuLevelName = name
         ecuLevelPid = pid
         ecuFuelResolved = true
-        FsLog.i(TAG, "ecu 012F slot name=$ecuLevelName pid=${pid ?: "none"} write=${cfg.feed012f}")
+        FsLog.i(TAG, "ecu 012F slot name=$ecuLevelName pid=${pid ?: "none"} write=never")
+        noteCorrectedPid(t)
+        if (readbackArmedGen != stockReadbackGen) {
+            readbackArmedGen = stockReadbackGen
+            scheduleStockReadback(Float.NaN, "none")
+        }
+    }
+
+    /** Torque id of the Corrected PID, for the settings override card. Unknown until the inventory lists it. */
+    private fun noteCorrectedPid(t: ITorqueService) {
+        val all = runCatching { t.listAllPIDs() }.getOrNull() ?: return
+        val infos = runCatching { t.getPIDInformation(all) }.getOrNull() ?: return
+        val n = minOf(all.size, infos.size)
+        var id: String? = null
+        for (i in 0 until n) {
+            if (Pids.csvName(infos[i]) == Pids.PLUGIN_CORRECTED) {
+                id = all[i]
+                break
+            }
+        }
+        val f = File(filesDir, Curve.CORRECTED_PID_FILE)
+        if (id == null) {
+            if (f.isFile) f.delete()
+            return
+        }
+        AtomicFile.write(f, id)
     }
 
     private fun sampleOnce() {
@@ -737,7 +756,7 @@ class PluginService : Service() {
         reloadCfgIfDirty()
         ensureRuntimes()
         if (pidNames.isEmpty()) resolvePids()
-        else if (cfg.write012f && !ecuFuelResolved) resolveEcuFuel(t)
+        else if (!ecuFuelResolved) resolveEcuFuel(t)
         val speedRaw = speedPid?.let { readDouble(t, it) } ?: 0.0
         val speedKmh = speedRaw
         val active = resolveActiveTank(t)
@@ -838,7 +857,7 @@ class PluginService : Service() {
         val lowRange = lowSt != null
         var stale = false
         if (raw != null && raw.isFinite() && !src.missing) {
-            val tankGal = priorFor(id).cap
+            val tankGal = if (trustedVehicle()) curveFor(id).usableGal?.takeIf { it.isFinite() && it > 0.0 } else null
             when (rt.stale.observe(raw, rt.usedGal, tankGal, FuelMath.SENDER_CEIL_PCT * rt.math.unit,
                 floor = if (lowRange) 0.0 else Double.NEGATIVE_INFINITY)) {
                 StaleLevelGuard.Verdict.REFRESH -> {
@@ -857,7 +876,7 @@ class PluginService : Service() {
                 StaleLevelGuard.Verdict.OK -> {}
             }
         }
-        val valid = !stale && rt.math.isValidSample(raw, ecu, rt.math.smoothed, lowRange, cfg.lowRangePct) && !src.missing
+        val valid = !stale && rt.math.isValidSample(raw, ecu, rt.math.smoothed, lowRange, lowThresholdPct()) && !src.missing
         val logging = rt.sessions.isOpen && lastActive == id.toString()
         // Burn before the level step: the corrected outputs carry it below the low range ([CorrectedLow]);
         // smoothed is map-free and only uses it for the parked-fill rule.
@@ -875,7 +894,6 @@ class PluginService : Service() {
                         mode = TrackMode.HOLD, ecu = ecu == true,
                     ),
                 )
-                stepLive(rt, dF)
             }
             if (lowSt != null) {
                 lowAfter(rt, lowSt, raw, false, speedKmh, now, dF, logging)
@@ -939,7 +957,6 @@ class PluginService : Service() {
                     ecu = ecu == true,
                 ),
             )
-            stepLive(rt, dF)
         }
         if (id == 1) {
             publishFromSmoothed(t, live, smoothed)
@@ -1016,46 +1033,44 @@ class PluginService : Service() {
             publishPending(t, rt, smoothed)
             return
         }
-        val prior = priorFor(1)
-        val chunkOut = lowCorrected(rt, rt.corrChunk, livePublish(rt), prior.cap?.takeIf { prior.ownModel })
-        val bandOut = lowCorrected(rt, rt.corrBand, bandPublish(rt), bandModel()?.second)
-        val kalOut = lowCorrected(rt, rt.corrKal, kalmanPublish(rt), kalmanModel()?.g98)
+        val corrected = correctedOf(rt, smoothed)
         lowRowPending?.let { row ->
             lowRowPending = null
             fun num(x: Double): Any = x.takeIf { it.isFinite() } ?: org.json.JSONObject.NULL
-            runCatching {
-                diagnosticCapture.row(row.put("correctedChunkPct", num(chunkOut.correctedPct))
-                    .put("correctedBandPct", num(bandOut.correctedPct)).put("correctedKalmanPct", num(kalOut.correctedPct)))
-            }
+            runCatching { diagnosticCapture.row(row.put("correctedPct", num(corrected))) }
         }
         publishSmoothed(t, smoothed)
-        runCatching { publishBand(t, bandOut) }
-        runCatching { publishKalman(t, kalOut) }
-        runCatching { publishChunk(t, chunkOut) }
-        runCatching { publishTankSizes(t) }
-        writeStockFuelLevel(t, smoothed, chunkOut.correctedPct, bandOut.correctedPct, kalOut.correctedPct)
+        if (corrected.isFinite()) setPluginPid(t, Pids.PLUGIN_CORRECTED, corrected.toFloat())
+        publishTankEst(t)
         updatePresence(statusText())
     }
 
+    /** Smoothed-percent threshold for the low-end smoother. A curve value replaces the setting. */
+    private fun lowThresholdPct(): Double {
+        val fromCurve = if (trustedVehicle()) curveFor(1).lowSmoothTriggerIn else null
+        return fromCurve?.takeIf { it.isFinite() } ?: cfg.lowRangePct
+    }
+
     /** Low-range threshold for tank 1, level units. */
-    private fun lowRangeLevel(rt: TankRt): Double = cfg.lowRangePct * rt.math.unit
+    private fun lowRangeLevel(rt: TankRt): Double = lowThresholdPct() * rt.math.unit
 
     /**
-     * Tank 1 corrected output with its own map: below the low range the counter burn moves it through that map
-     * ([CorrectedLow]); [capGal] null (unity, no own size) leaves it as given.
+     * Gauge percent from the tank curve of internal smoothed. Tank 1 carries burn below the low range
+     * through usableGal only. Null usableGal leaves the mapped percent unmoved.
      */
-    private fun lowCorrected(rt: TankRt, c: CorrectedLow, out: TankPublish, capGal: Double?): TankPublish {
-        val sm = rt.math.smoothed?.takeIf { it.isFinite() } ?: return out
-        val y = c.step(
-            out.correctedPct, sm, lowRangeLevel(rt), rt.math.solidZero, rt.math.lowPulled, rt.math.reacquiring,
-            rt.usedGal, capGal ?: Double.NaN, rt.tickMs,
+    private fun correctedOf(rt: TankRt, smoothed: Double): Double {
+        val mapped = Curve.percent(curveFor(rt.id), smoothed)
+        if (rt.id != 1) return mapped
+        val cap = curveFor(1).usableGal?.takeIf { it.isFinite() && it > 0.0 }
+        return rt.corrLow.step(
+            mapped, smoothed, lowRangeLevel(rt), rt.math.solidZero, rt.math.lowPulled, rt.math.reacquiring,
+            rt.usedGal, cap ?: Double.NaN, rt.tickMs,
         )
-        return if (y == out.correctedPct || !y.isFinite()) out else out.copy(correctedPct = y)
     }
 
     private fun publishExtraFrom(t: ITorqueService, id: Int, rt: TankRt, smoothed: Double) {
         if (!trustedVehicle()) return
-        publishExtra(t, id, smoothed, livePublish(rt).correctedPct)
+        publishExtra(t, id, smoothed, Curve.percent(curveFor(id), smoothed))
     }
 
     private fun onEcu(connected: Boolean) {
@@ -1530,13 +1545,13 @@ class PluginService : Service() {
     }
 
     private fun resetVehicleRuntime() {
-        priorCache.clear(); bandCache = null; kalCache = null
+        curveCache.clear()
         pidNames = emptyMap(); ecuFuelResolved = false
         ecuLevelName = ECU_FUEL_NAME; ecuLevelPid = null
         suppressFillUntilMs = 0L
         fordPid = null; speedPid = null; fuelUsedPid = null; galHrPid = null; galMinPid = null; mpgPid = null
         mpgUnit = ""; galHrUnit = ""; galMinUnit = ""; sessionFlowHrUnit = null; sessionFlowMinUnit = null
-        lastRawPct = null; lastLiveLine = null; loggedFlowUnit = false; logged012fWrite = false
+        lastRawPct = null; lastLiveLine = null; loggedFlowUnit = false
         resetStockDiagnostics()
         driveSourcesLogged = false; fuelDetect = null; fuelDetectTried = false; detectQueue = null
         lastActive = FixFuelPrefs.ACTIVE_TANK1
@@ -1601,11 +1616,13 @@ class PluginService : Service() {
                     }
                     ProfileStore.DataLock.lock()
                     try {
+                        Curve.ensure(dir)
                         val sessions = FuelV2.loadSessions(File(dir, "raw"), openSessions)
                         if (sessions.isEmpty()) {
                             FsLog.i(TAG, "kalman refit (stale) tank$tank: no sessions")
                         } else {
-                            Kalman.update(dir, sessions, null)
+                            val fit = Kalman.update(dir, sessions, null)
+                            Curve.onKalmanRun(dir, fit)
                             if (Kalman.loadModel(dir) == null) FsLog.w(TAG, "kalman refit (stale) tank$tank failed")
                         }
                     } finally {
@@ -1613,7 +1630,7 @@ class PluginService : Service() {
                     }
                 }
             }) {
-                priorCache.remove(tank)
+                curveCache.remove(tank)
             }
         }
     }
@@ -1914,6 +1931,7 @@ class PluginService : Service() {
             .onFailure { FsLog.w(TAG, "sendPIDDataV2: ${it.message}") }
         runCatching { logPluginPidInventory(t) }
             .onFailure { FsLog.w(TAG, "pluginPidInventory: ${it.message}") }
+        noteCorrectedPid(t)
         FsLog.i(TAG, "registered tank1 PIDs extras=${cfg.extras.map { it.id }} volumeUnit=$pidVolumeUnit")
     }
 
@@ -2003,11 +2021,6 @@ class PluginService : Service() {
         // Withdraw only our own previous stock-slot feedback; this is Torque cache metadata,
         // never an ECU write. No numeric previous-car correction survives identity pending.
         // Retired Remaining/DTE names are never written (a NaN write would re-create them).
-        if (logged012fWrite && !isFordName(ecuLevelName)) {
-            setPid(t, ecuLevelName, "Fuel", "%", 100f, Float.NaN)
-            ecuLevelPid?.takeIf { it != ecuLevelName && !isFordName(it) }?.let { setPid(t, it, "Fuel", "%", 100f, Float.NaN) }
-        }
-        logged012fWrite = false
         resetStockDiagnostics()
         lastRawPct = null
         lastLiveLine = null
@@ -2021,134 +2034,21 @@ class PluginService : Service() {
      */
     private fun publishPending(t: ITorqueService, rt: TankRt, smoothed: Double) {
         publishSmoothed(t, smoothed)
-        val out = unityPublish(smoothed)
-        runCatching { publishFit(t, out, Pids.PLUGIN_KALMAN_CORRECTED) }
-        runCatching { publishFit(t, out, Pids.PLUGIN_CHUNK_CORRECTED) }
-        runCatching { publishFit(t, out, Pids.PLUGIN_BAND_CORRECTED) }
-        if (rt.math.smoothed != null) writeStockFuelLevel(t, smoothed, out.correctedPct, Double.NaN, Double.NaN, pending = true)
+        if (smoothed.isFinite()) setPluginPid(t, Pids.PLUGIN_CORRECTED, smoothed.toFloat())
         updatePresence(statusText())
     }
-
-    /** Unity map: corrected = smoothed. */
-    private fun unityPublish(sm: Double): TankPublish = corrOnly(sm, sized = sm.isFinite())
-
-    /** Only the corrected percent is used; Remaining and DTE are retired and stay NaN. */
-    private fun corrOnly(corr: Double, sized: Boolean): TankPublish =
-        TankPublish(Double.NaN, Double.NaN, corr, 0.0, Double.NaN, Double.NaN, sized = sized)
 
     private fun publishSmoothed(t: ITorqueService, smoothed: Double) {
         setPluginPid(t, Pids.PLUGIN_SMOOTHED, LevelScale.display(smoothed, levelUnit(1)).toFloat())
     }
 
-    private var bandCache: Triple<Long, DoubleArray, Double>? = null
-
-    /** Band map (model-band.json) for tank 1, reloaded only when the file changes (drive end / fill). */
-    private fun bandModel(): Pair<DoubleArray, Double>? {
-        if (!trustedVehicle()) return null
-        val f = File(ProfileStore.tankDir(filesDir, profileId, 1), BandFit.FILE)
-        val m = if (f.isFile) f.lastModified() else -1L
-        bandCache?.let { if (it.first == m) return it.second to it.third }
-        val loaded = BandFit.load(f.parentFile!!)
-        bandCache = loaded?.let { Triple(m, it.first, it.second) }
-        return loaded
-    }
-
-    /** No band model: corrected percent is the smoothed percent. */
-    private fun bandPublish(rt: TankRt): TankPublish {
-        val sm = rt.math.smoothed?.takeIf { it.isFinite() }
-        val loaded = bandModel()
-        if (loaded == null || sm == null) return corrOnly(sm ?: Double.NaN, sized = false)
-        val (g, cap) = loaded
-        val v = { l: Double -> BandFit.vAt(l.coerceIn(0.0, 100.0), g) }
-        return corrOnly(FuelV2.correctedPct(sm, v, cap).takeIf { it.isFinite() } ?: sm, sized = cap > 0.0)
-    }
-
-    private var kalCache: Pair<Long, Kalman.Model?>? = null
-
-    private fun kalmanModel(): Kalman.Model? {
-        if (!trustedVehicle()) return null
-        val f = File(ProfileStore.tankDir(filesDir, profileId, 1), Kalman.MODEL)
-        val m = if (f.isFile) f.lastModified() else -1L
-        kalCache?.let { if (it.first == m) return it.second }
-        val loaded = Kalman.loadModel(f.parentFile!!)
-        kalCache = m to loaded
-        return loaded
-    }
-
-    /** Kalman starts as a unity map: until its fit has its own size, corrected percent is the smoothed percent. */
-    private fun kalmanPublish(rt: TankRt): TankPublish {
-        val sm = rt.math.smoothed?.takeIf { it.isFinite() } ?: return corrOnly(Double.NaN, sized = false)
-        val km = kalmanModel()
-        if (km == null || !(km.g98 > 0.0)) return unityPublish(sm)
-        return corrOnly(FuelV2.correctedPct(sm, { km.v(it) }, km.g98).takeIf { it.isFinite() } ?: sm, sized = true)
-    }
-
-    private fun publishKalman(t: ITorqueService, b: TankPublish) = publishFit(t, b, Pids.PLUGIN_KALMAN_CORRECTED)
-
-    private fun publishChunk(t: ITorqueService, b: TankPublish) = publishFit(t, b, Pids.PLUGIN_CHUNK_CORRECTED)
-
-    private fun publishBand(t: ITorqueService, b: TankPublish) = publishFit(t, b, Pids.PLUGIN_BAND_CORRECTED)
-
-    /** Corrected percent is written when finite. Remaining and DTE are not written (retired). */
-    private fun publishFit(t: ITorqueService, b: TankPublish, correctedName: String) {
-        if (b.correctedPct.isFinite()) setPluginPid(t, correctedName, b.correctedPct.toFloat())
-    }
-
-    /** Tank size per fit, in the unit pinned at registration. Unwritten PIDs are left alone. */
-    private fun publishTankSizes(t: ITorqueService) {
-        fun pub(name: String, gal: Double?) {
-            if (gal == null || !gal.isFinite() || gal <= 0.0) return
-            val vol = if (pidVolumeUnit == "l") (gal * Units.LITERS_PER_GAL).toFloat() else gal.toFloat()
-            setPluginPid(t, name, vol)
-        }
-        pub(Pids.PLUGIN_TANK_CHUNK, priorFor(1).cap)
-        pub(Pids.PLUGIN_TANK_BAND, bandModel()?.second)
-        pub(Pids.PLUGIN_TANK_KALMAN, kalmanModel()?.g98?.takeIf { it > 0.0 })
-    }
-
-    /** [pending]: only this connection's smoothed (unity) value may be fed while identity is unresolved. */
-    private fun writeStockFuelLevel(t: ITorqueService, smoothedPct: Double, chunkPct: Double, bandPct: Double?, kalmanPct: Double?,
-        pending: Boolean = false) {
-        if (!trustedVehicle() && !pending) return
-        val corrected = FixFuelPrefs.feedValue(cfg.feed012f, LevelScale.display(smoothedPct, levelUnit(1)), chunkPct, bandPct, kalmanPct) ?: return
-        val rt1 = tanks[1]
-        if (rt1 != null && (pending || !rt1.ledger.anchored) && (rt1.math.smoothed == null || !corrected.isFinite() || corrected <= 0.0)) {
-            // Unanchored with no usable reading: never push a placeholder 0% into Torque's stock slot.
-            return
-        }
-        if (ecuLevelName.equals(Pids.FORD_FUEL_NAME, ignoreCase = true)) {
-            FsLog.w(TAG, "skip 012F write: resolved name is Ford extra PID")
-            return
-        }
-        val v = corrected.toFloat()
-        val feed = stockFeedLabel(cfg.feed012f, bandPct, kalmanPct, pending)
-        stockLastSent = v
-        stockLastFeed = feed
-        setPid(t, ecuLevelName, "Fuel", "%", rmax = 100f, value = v, feed = feed)
-        val pid = ecuLevelPid
-        if (pid != null && !pid.equals(ecuLevelName, ignoreCase = true) && !isFordName(pid)) {
-            setPid(t, pid, "Fuel", "%", rmax = 100f, value = v, feed = feed)
-        }
-        if (!logged012fWrite) {
-            logged012fWrite = true
-            FsLog.i(TAG, "write 012F mode=${cfg.feed012f} name=$ecuLevelName pid=${pid ?: "none"} value=$corrected")
-            scheduleStockReadback(v, feed)
-        }
-    }
-
-    /**
-     * Diagnostics only: which input [FixFuelPrefs.feedValue] used for the stock-slot value, as "<setting>/<input>"
-     * (e.g. CORRECTED_KALMAN/kalman, CORRECTED_KALMAN/smoothed-fallback when that map has no value, SMOOTHED/smoothed).
-     */
-    private fun stockFeedLabel(mode: FeedMode, bandPct: Double?, kalmanPct: Double?, pending: Boolean): String {
-        val input = when (mode) {
-            FeedMode.OFF -> "off"
-            FeedMode.SMOOTHED -> "smoothed"
-            FeedMode.CORRECTED -> "chunk"
-            FeedMode.CORRECTED_BAND -> if (bandPct?.isFinite() == true) "band" else "smoothed-fallback"
-            FeedMode.CORRECTED_KALMAN -> if (kalmanPct?.isFinite() == true) "kalman" else "smoothed-fallback"
-        }
-        return "${mode.name}/$input" + if (pending) "(pending)" else ""
+    /** Tank Est from tank-est.json, display and PID only. Not written while identity is pending. */
+    private fun publishTankEst(t: ITorqueService) {
+        if (!trustedVehicle()) return
+        val gal = Curve.readEst(ProfileStore.tankDir(filesDir, profileId, 1)).gal ?: return
+        if (!gal.isFinite() || gal <= 0.0) return
+        val vol = if (pidVolumeUnit == "l") (gal * Units.LITERS_PER_GAL).toFloat() else gal.toFloat()
+        setPluginPid(t, Pids.PLUGIN_TANK_EST, vol)
     }
 
     private fun resetStockDiagnostics() {
@@ -2337,7 +2237,7 @@ class PluginService : Service() {
                     Fingerprint.save(pd, Fingerprint.merge(Fingerprint.load(pd), o))
                 }
                 val tdir = ProfileStore.tankDir(filesDir, target, id); val np = nameplateFor(id)
-                submitRollup("rollup $target tank$id", { ProfileStore.rollup(tdir, np, openSessions) }) { priorCache.clear() }
+                submitRollup("rollup $target tank$id", { ProfileStore.rollup(tdir, np, openSessions) }) { curveCache.clear() }
             } else {
                 // Left in the quarantine dir; closeSession parks the tree as unassigned.
                 FsLog.i(TAG, "quarantine close tank=$id samples=${closedQ.size} -> unassigned (not learned)")
@@ -2372,14 +2272,14 @@ class PluginService : Service() {
                 S("%1\$s gave no usable level for %2\$s. Check the adapter connection, or run Detect on the setup page.", S(FuelSources.byId(cfg.sourceId).label), profileName(profileId)),
             )
         }
-        closeLiveChunks(rt, closed)
         refreshOpen()
         refreshRecording()
         val dir = ProfileStore.tankDir(filesDir, profileId, id); val np = nameplateFor(id)
         FsLog.i(TAG, "session close tank=$id samples=${closed.size} files=${rt.sessions.sessionCount()}; rollup queued")
         var summary = ""
         submitRollup("rollup tank$id", { summary = ProfileStore.rollup(dir, np, openSessions) }) {
-            priorCache.remove(id)
+            curveCache.remove(id)
+            torque?.let { publishTankEst(it) }
             FsLog.i(TAG, "tank$id $summary")
         }
     }
@@ -2440,7 +2340,7 @@ class PluginService : Service() {
         for (tank in tanks) {
             val tdir = ProfileStore.tankDir(filesDir, profile, tank)
             val np = nameplateFor(tank)
-            submitRollup("rollup $profile tank$tank", { ProfileStore.rollup(tdir, np, openSessions) }) { priorCache.clear() }
+            submitRollup("rollup $profile tank$tank", { ProfileStore.rollup(tdir, np, openSessions) }) { curveCache.clear() }
         }
         FsLog.i(TAG, "unassigned $id assigned -> $profile files=${moved.map { it.name }}")
         refreshUnassignedNotice()
@@ -2741,7 +2641,7 @@ class PluginService : Service() {
         val u = levelUnit(1)
         return FuelMath.LowInput(
             sdPct = { lvl -> BandNoise.sd(st.bands, lvl / u) * u },
-            rangePct = cfg.lowRangePct,
+            rangePct = lowThresholdPct(),
             tauSec = cfg.lowTauSec,
             noiseMult = cfg.lowNoiseMult,
         )
@@ -2815,88 +2715,35 @@ class PluginService : Service() {
         FsLog.i(TAG, "tank1 since-fill used=$next anchor=$anchor added=$add")
     }
 
-    private class Prior(
-        val t0: Double,
-        val v: (Double) -> Double,
-        val v95: Double,
-        val hEst: Double,
-        val cap: Double?,
-        val reserve: Double,
-        val gpp: (Double) -> Double,
-        val ownModel: Boolean,
-    )
-
     /**
-     * No entered seed: a stored profile tankGal is a legacy value (often an old calculated estimate) and is not
-     * used. Each fit reports its own learned size; until then it reads 1:1.
+     * No entered seed: a stored profile tankGal is a legacy value and is not used as a gauge size.
      */
     @Suppress("UNUSED_PARAMETER")
     private fun nameplateFor(id: Int): Double? = null
 
-    /** Cached; invalidated at bind, profile switch, session-close rollup and pref changes. */
-    private fun priorFor(id: Int): Prior {
-        if (!identityReady || quarantineDir != null) return loadPrior(id, null)
-        val nameplate = nameplateFor(id)
-        priorCache[id]?.let { (np, p) -> if (np == nameplate) return p }
-        val p = loadPrior(id, nameplate)
-        priorCache[id] = nameplate to p
-        return p
+    /** Active curve for [id]. ensure() on a miss. Cleared on vehicle reset and after a rollup. */
+    private fun curveFor(id: Int): FuelCurve {
+        if (!trustedVehicle()) return Curve.linear()
+        val dir = ProfileStore.tankDir(filesDir, profileId, id)
+        val f = File(dir, Curve.FILE)
+        val m = if (f.isFile) f.lastModified() else -1L
+        curveCache[id]?.let { (mt, c) -> if (mt == m && f.isFile) return c }
+        val c = Curve.ensure(dir)
+        val mt = File(dir, Curve.FILE).let { if (it.isFile) it.lastModified() else m }
+        curveCache[id] = mt to c
+        return c
     }
 
-    /** A chunk model.json is that fit's own size. Otherwise corrected percent is 1:1 and the cap is the user seed, or none. */
-    private fun loadPrior(id: Int, nameplate: Double?): Prior {
-        val seed = nameplate?.takeIf { it > 0.0 }
-        val stored = if (identityReady && quarantineDir == null) ProfileStore.storedMap(ProfileStore.tankDir(filesDir, profileId, id)) else null
-        if (stored != null) {
-            val (edges, g, cap) = stored
-            val v = { level: Double -> FuelV2.vAt(level, edges, g) }
-            val v95 = v(FuelV2.L_HI)
-            val hEst = if (cap > v95) cap - v95 else 0.0
-            val reserve = FuelV2.reserveGal(0.0)
-            return Prior(seed ?: cap, v, v95, hEst, cap, reserve, { level -> FuelV2.gpp(level, edges, g) }, ownModel = true)
+    /** Open raw sessions: bytes already on disk, keyed tank/filename and the session id. */
+    private fun snapshotOpenCaps(): Map<String, Long> {
+        val out = HashMap<String, Long>()
+        for ((id, rt) in tanks) {
+            val f = rt.sessions.diskFile() ?: continue
+            val n = f.length()
+            out["$id/${f.name}"] = n
+            out[f.name.removeSuffix(".jsonl")] = n
         }
-        val v = { level: Double -> if (seed != null) (level / 100.0) * seed else 0.0 }
-        val reserve = FuelV2.reserveGal(0.0)
-        return Prior(seed ?: 0.0, v, if (seed != null) seed * FuelV2.L_HI / 100.0 else 0.0, 0.0, seed, reserve, { if (seed != null) seed / 100.0 else 0.0 }, ownModel = false)
-    }
-
-    /** Per tick: O(1). Only this tick's burn moves the ledger; chunk corrections wait for session close. */
-    private fun stepLive(rt: TankRt, dF: Double) {
-        Live.tick(rt.ledger, dF)
-    }
-
-    /** Session close: build the closed session once and apply its chunk corrections to the ledger. */
-    private fun closeLiveChunks(rt: TankRt, samples: List<Sample>) {
-        if (samples.size < 2 || !rt.ledger.anchored) return
-        val prior = priorFor(rt.id)
-        val n = samples.size
-        val session = FuelSession(
-            "closed", DoubleArray(n) { samples[it].t / 1000.0 }, DoubleArray(n) { samples[it].rawPct },
-            DoubleArray(n) { samples[it].smoothedPct }, DoubleArray(n) { samples[it].fuelUsedGal },
-            DoubleArray(n) { samples[it].speed }, BooleanArray(n) { samples[it].fill },
-        )
-        val k = Live.closeChunks(rt.ledger, session, prior.gpp, placeholderNMin(), prior.v, prior.v95)
-        FsLog.i(TAG, "tank${rt.id} close: applied $k drive chunks to the ledger (rHat=${"%.2f".format(rt.ledger.rHat)})")
-    }
-
-    private fun placeholderNMin(): Int {
-        val tau = 3.5
-        val sig = 1.1
-        val scaled = 1.25 * sig / FuelV2.SE_TARGET
-        return ceil(2.0 * tau * scaled * scaled).toInt().coerceAtLeast(10)
-    }
-
-    /** Chunk fit (or an extra tank's own map): corrected percent only; 1:1 until that fit has its own model. */
-    private fun livePublish(rt: TankRt): TankPublish {
-        val prior = priorFor(rt.id)
-        val sm = rt.math.smoothed?.takeIf { it.isFinite() } ?: return corrOnly(Double.NaN, sized = false)
-        val cap = prior.cap
-        val corrected = if (prior.ownModel && cap != null && cap > 0.0) {
-            FuelV2.correctedPct(sm, prior.v, cap).takeIf { it.isFinite() } ?: sm
-        } else {
-            sm
-        }
-        return corrOnly(corrected, sized = cap != null && cap > 0.0)
+        return out
     }
 
     private fun loadTank1Ledger(rt: TankRt) {
@@ -3249,9 +3096,12 @@ class PluginService : Service() {
         @Volatile
         var isRunning: Boolean = false
 
-        /** True while any tank session is open. Export and import refuse when this is set. */
+        /** True while any tank session is open. Export still copies the bytes already on disk. */
         @Volatile
         var recording: Boolean = false
+
+        /** Byte caps for open raw sessions. Keys are `tank/filename` and the session id. */
+        fun exportOpenCaps(): Map<String, Long> = instance?.snapshotOpenCaps() ?: emptyMap()
 
         /** The live service (main thread); null when not created or destroyed, so the receiver falls back to a start. */
         @Volatile

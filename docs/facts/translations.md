@@ -46,6 +46,8 @@ A normal build packages every shipped locale from the catalog. It does not call 
 
 A new or changed sentence with no matching translation is packaged as the English. The build succeeds and prints how many sentences fell back. There is no English-only build flag.
 
+The vehicle export prompt (`PROMPT.txt`) and format note (`FORMAT.txt`) are English constants in `Curve.kt`. They are not `S()` definition sites and are not translated. The in-app export button stays a normal `S()` string.
+
 ## Skill
 
 `/update-translations` runs in a coder session. No plan. The coder runs `./scripts/i18n-outstanding`, translates only that list, in large batches, and commits with this checkout's Build and Commit lines. Grok writes the text. No other translation service.

@@ -102,9 +102,6 @@ class BurnGateTest {
         assertTrue(s.raw[2].isNaN())
         assertTrue(s.sm[2].isNaN())
         assertEquals(1.5, s.used.last() - 0.0, 1e-9)
-        // Gap text uses only finite levels: start = end = 55, no bogus 55% (or 97%) gap.
-        val gap = ProfileStore.gapText(listOf(s), null)
-        assertTrue(gap, gap.contains("loggedPct=0.0"))
     }
 
 }

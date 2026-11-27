@@ -370,3 +370,7 @@ Every closed-part update is one full rebuild. Stops are gradient, step, cap 200,
 
 - Review review-diff-ad95815d9a3c: fieldHost cast EditText.parent to TextInputLayout. Material 1.13 addView puts the field in an inner FrameLayout, so the first addField (and markField) threw ClassCastException. Walk parents to the TextInputLayout.
 - Plan sandbox/plans/material3-look-and-feel-20261123-2250-plan.md. Plan Status stays DRAFT: that file is not writable by this role.
+
+## 2026-11-27 - One curve drives the gauge
+
+One curve drives the gauge. Kalman replaces it only while Auto-tune is on, and a load replaces it outright.

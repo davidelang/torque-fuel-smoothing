@@ -181,33 +181,6 @@ class IdentityTest {
     }
 
     @Test
-    fun test38FeedModeOffSmoothedCorrected() {
-        // Default = previous behavior (corrected); the legacy unchecked box maps to Off.
-        assertEquals(FeedMode.CORRECTED, FixFuelPrefs.feedMode(null, null))
-        assertEquals(FeedMode.CORRECTED, FixFuelPrefs.feedMode(null, true))
-        assertEquals(FeedMode.OFF, FixFuelPrefs.feedMode(null, false))
-        assertEquals(FeedMode.SMOOTHED, FixFuelPrefs.feedMode("SMOOTHED", false))
-        assertEquals(FeedMode.CORRECTED, FixFuelPrefs.feedMode("bogus", null))
-    }
-
-    @Test
-    fun test39FeedPicksItsOwnMapAndMigratesFromGaugeMap() {
-        assertEquals(listOf("OFF", "SMOOTHED", "CORRECTED", "CORRECTED_BAND", "CORRECTED_KALMAN"), FeedMode.entries.map { it.name })
-        assertEquals(FeedMode.CORRECTED, FixFuelPrefs.migrateFeed(FeedMode.CORRECTED))
-        assertEquals(FeedMode.CORRECTED_BAND, FixFuelPrefs.migrateFeed(FeedMode.CORRECTED_BAND))
-        assertEquals(FeedMode.CORRECTED_KALMAN, FixFuelPrefs.migrateFeed(FeedMode.CORRECTED_KALMAN))
-        assertEquals(FeedMode.SMOOTHED, FixFuelPrefs.migrateFeed(FeedMode.SMOOTHED))
-        assertEquals(FeedMode.OFF, FixFuelPrefs.migrateFeed(FeedMode.OFF))
-        assertEquals(FeedMode.CORRECTED_KALMAN, FixFuelPrefs.feedMode("CORRECTED_KALMAN", null))
-        assertEquals(71.1, FixFuelPrefs.feedValue(FeedMode.CORRECTED, 82.7, 71.1, 73.4, 75.3)!!, 0.0)
-        assertEquals(73.4, FixFuelPrefs.feedValue(FeedMode.CORRECTED_BAND, 82.7, 71.1, 73.4, 75.3)!!, 0.0)
-        assertEquals(75.3, FixFuelPrefs.feedValue(FeedMode.CORRECTED_KALMAN, 82.7, 71.1, 73.4, 75.3)!!, 0.0)
-        assertEquals(82.7, FixFuelPrefs.feedValue(FeedMode.SMOOTHED, 82.7, 71.1, 73.4, 75.3)!!, 0.0)
-        assertNull(FixFuelPrefs.feedValue(FeedMode.OFF, 82.7, 71.1, 73.4, 75.3))
-        assertEquals(82.7, FixFuelPrefs.feedValue(FeedMode.CORRECTED_KALMAN, 82.7, 71.1, null, null)!!, 0.0)
-    }
-
-    @Test
     fun test100IdentityHeader() {
         assertEquals("C410F1", identityHeader("2216C1", "SAE J1850 PWM"))
         assertEquals("", identityHeader("2216C1", null))

@@ -1,6 +1,6 @@
 # Fuel Smoothing for Torque
 
-Fuel Smoothing is a plugin for **Torque Pro**. It reads the fuel-level sensor, holds the displayed level steady when fuel sloshes, and learns how much fuel each part of the gauge represents. You get a steadier reading and a corrected (linearized) percent. Either can be fed back onto Torque's stock fuel level, so Torque's own fuel remaining and distance to empty use it.
+Fuel Smoothing is a plugin for **Torque Pro**. It reads the fuel-level sensor, holds the displayed level steady when fuel sloshes, and maps that smoothed level through one curve per tank. You get a steadier reading and a corrected (linearized) percent. The plugin does not write Torque's stock fuel level (012F). A custom PID can read the Corrected value so Torque's own fuel remaining and distance to empty use it.
 
 It is not affiliated with Torque or Ian Hawkins.
 
@@ -16,7 +16,7 @@ Braking, accelerating, cornering, and slopes move the fuel in the tank, so the r
 
 The smoothed reading is published as **[FuelSmooth] Smoothed Fuel Level** (short name SmFuel, id ffd001), in percent. Put it on any Torque dashboard.
 
-Earlier versions also published Remaining and DTE PIDs for each fit and each extra tank. Those are no longer registered or written. The plugin does not blank them on connect, because a write under those names would create the entries again. In Torque, open **Manage extra PIDs** and delete leftover **[FuelSmooth] Remaining** and **DTE** rows, any **0-equation** **[FixFuel]** or **[OldFord]** rows, and any second copy of a Smoothed, Corrected, or Tank size reading. Keep the one entry per output that updates on the next connected drive (the live short names are SmFuel, CorrChk, CorrBand, CorrKal, TankChk, TankBand, and TankKal). Use Torque's own fuel remaining and distance to empty.
+Earlier versions published a corrected percent and a tank size for each of Chunk, Band, and Kalman, plus Remaining and DTE. Those names are no longer registered or written. The plugin does not blank them on connect, because a write under those names would create the entries again. In Torque, open **Manage extra PIDs** and delete leftover Chunk, Band, and Kalman rows, **Remaining** and **DTE** rows, any **0-equation** **[FixFuel]** or **[OldFord]** rows, and any second copy of a Smoothed, Corrected, or Tank Est reading. Keep the one entry per output that updates on the next connected drive (the live short names are SmFuel, Corr, and TankEst, plus each extra tank's smoothed and corrected names). Use Torque's own fuel remaining and distance to empty.
 
 ## Burn gate
 
@@ -26,7 +26,7 @@ Fuel is counted only while the engine runs. The plugin itself runs only while To
 
 Standard OBD fuel-rate readings and Torque's calculated fuel flow are always read as liters, which is how they are reported. You do not set that. Only a manufacturer-specific flow PID can need an override, `"flowUnit": "gal"` or `"l"`, in that profile's `profile.json`. There is no settings control for this yet. If fuel used looks about 3.8 times too high or too low, liters and gallons are mixed on that kind of PID.
 
-Tank size PIDs are written in Torque's own volume unit (gallons or liters). That unit is fixed when the plugin registers the readings with Torque, so a later unit change does not create a second Tank size entry. The plugin does not publish fuel remaining or distance to empty. Torque computes those itself from the fuel level (fed by the plugin when you choose so), the tank size in the Torque vehicle profile, and that profile's long-term mpg.
+Tank Est is written in Torque's own volume unit (gallons or liters). That unit is fixed when the plugin registers the reading with Torque, so a later unit change does not create a second Tank Est entry. The plugin does not publish fuel remaining or distance to empty, and it does not write 012F. Torque computes remaining and distance to empty from a custom PID that reads Corrected, the tank size in the Torque vehicle profile, and that profile's long-term mpg.
 
 ## Install and enable
 
@@ -98,9 +98,9 @@ A **"No fuel level this drive"** notification means the fuel source gave no usab
 
 ## Learned tank size
 
-There is no tank size to enter in the plugin. Each learned map reports its own size; until it has one, that map reads one to one with the gauge. Enter your tank size in the Torque vehicle profile, where Torque uses it for its own fuel remaining and distance to empty. A tank size stored by earlier versions (typed, or an old calculated estimate) is no longer used. Additional tanks have no size field either.
+There is no tank size to enter in the plugin. One curve per tank drives the gauge. A linear curve matches the smoothed level one to one. **Auto-tune**, while on, lets a newly saved publishable Kalman fit replace that curve. Turning Auto-tune on does not apply a fit that already finished. **Load linear curve** and **Import** replace the curve and turn Auto-tune off. **Tank Est** is a display of size (from the curve, else a publishable Kalman fit, else a linear estimate from hard burn chains). It does not move the gauge.
 
-Under **Learned tank size**, each learned map has its own size line, in gallons, and a chart. The chart's horizontal axis is smoothed percent. The vertical axis is that map's corrected percent minus the smoothed percent. A line on zero means the map matches the gauge one to one.
+Under **Curve**, the setup page shows the curve kind and version, the Auto-tune switch, Tank Est and its method, above-100% and reserve fuel when the curve has them, the low-smooth trigger when it is set, and the error chart stored for that tank. The chart's horizontal axis is gauge percent. It draws the active curve, the latest Kalman fit, and the gallon error of hard burn chains against Tank Est. Enter your tank size in the Torque vehicle profile, where Torque uses it for its own fuel remaining and distance to empty.
 
 ![Size lines and chart](images/phone/fits.jpg)
 
@@ -111,7 +111,7 @@ Under **Learned tank size**, each learned map has its own size line, in gallons,
 | Setting | Valid values | Default | Meaning |
 |---|---|---|---|
 | Show fuel level in notification | on/off | on | Shows the level in the plugin's notification |
-| Feed fuel level back to Torque (overrides 012F) | Off, Smoothed %, or a corrected percent | | Off writes nothing. Smoothed % writes the smoothed level onto Torque's stock Fuel Level (012F), so existing gauges show it. A corrected-percent choice is described with the map it comes from. Nothing is written until there is a valid value |
+| Torque Fuel Level (012F) | | | The plugin does not write 012F. The card shows the Corrected long name and, when Torque has listed that PID, its Torque id and the equation `[that id]`. **Save 012F override** writes a one-row custom-PID file you import in Torque. If the id is not known yet, no equation is invented |
 | Smoothing τ seconds | 0 – 600 (0 = no extra averaging) | 0 | Extra exponential averaging on top of slosh rejection |
 | Max skew %/s | greater than 0, up to 10 | 0.05 | The most the smoothed level may change per second while driving |
 | Verbose logging | on/off | off | Adds per-second lines to the Android log. Off by default |
@@ -134,7 +134,7 @@ Each stretch with no fuel added is a burn chain: the tank holds at least the fue
 
 When a drive starts at least 5% lower than the previous one ended, some driving was not recorded (for example with the phone not connected). That drop is the chain's gap. A long parked pause with little change is not a gap. A chain with no gap is a firm lower bound on tank size. A chain with a gap is kept too, as a softer bound, because the unrecorded driving may have hidden fuel added.
 
-Chains are rebuilt from the stored drives at the end of every drive and saved per tank in `chains.json`. Each entry has the start level (`startPct`), end level (`endPct`), recorded fuel burned (`burnedGal`), total gap (`gapPct`, with the number of gaps), whether it is a firm bound (`hard`), its start and end times, the number of drives, and how it started and ended (`history`, `rise`, or `open` for the current chain). Chains are a diagnostic and do not change any published value.
+Chains are rebuilt from the stored drives at the end of every drive and saved per tank in `chains.json`. Each entry has the start level (`startPct`), end level (`endPct`), recorded fuel burned (`burnedGal`), total gap (`gapPct`, with the number of gaps), whether it is a firm bound (`hard`), its start and end times, the number of drives, and how it started and ended (`history`, `rise`, or `open` for the current chain). Chains do not move the gauge. When the curve has no usable gallons and there is no publishable Kalman size, hard chains can supply the Tank Est display (and that display's PID).
 
 Keep driving and filling up. Early corrected values can be off. They improve as more partial tanks are logged.
 
@@ -161,58 +161,25 @@ Privacy policy: https://fuel-smoothing.lang.hm/privacy/
 - **Fuel used looks about 3.8× too high or too low.** A manufacturer-specific flow PID has the wrong unit. Set that profile's `flowUnit`.
 - **Data went to the wrong vehicle.** Select the right profile in Torque before the drive. Answer the vehicle question in the notification or on the setup page.
 - **Corrected percent looks off.** More partial tanks tighten the estimate. Early values can be off.
-- **Torque's fuel remaining or distance to empty looks off.** Torque computes those from the fed level and the tank size and long-term mpg in the Torque vehicle profile. Check that tank size against the learned sizes under **Learned tank size**.
+- **Torque's fuel remaining or distance to empty looks off.** Torque computes those from the custom PID that reads Corrected, and from the tank size and long-term mpg in the Torque vehicle profile. The plugin does not write 012F. Compare that tank size with Tank Est on the setup page.
 - **Smoothed level reacts slowly after a real change.** That is the max-skew limit. Raise it a little (for example 0.1).
 
-## Chunk fit
+## One curve
 
-The blue size line under **Learned tank size** reads **Chunk:** followed by this fit's own learned size in gallons, for example `Chunk: 16.4 gal`. Until this fit has learned a size, the line reads `Chunk: no size yet`.
+One curve per tank maps the smoothed level to the published corrected percent. A bundled linear curve leaves the percent unchanged. **Load linear curve** installs that curve and turns **Auto-tune** off. **Import** previews kind, usable gallons, the reliable maximum as a percent, fuel above 100%, reserve, and the low-smooth trigger, and warns when the file's vehicle or source differs. Confirming the preview loads that curve and turns Auto-tune off. A file that breaks the curve rules is refused.
 
-This fit averages the short pieces of each drive across the gauge. Each piece is weighted by the fuel it covers and by how noisy it was, with a bound so one odd drive cannot dominate. It is refit at the end of each drive, then saved and loaded at startup. Corrected percent is this fit's fuel at the current gauge divided by this fit's full-to-empty capacity, so 0% and 100% match the gauge and an overall scale error cancels out.
+While **Auto-tune** is on, a Kalman fit that was saved and is publishable replaces the curve. A fit the fitter refuses to save does not. Turning the switch on writes only the Auto-tune flag. If the current curve was imported, the switch asks you to confirm before it turns on. Cancel leaves it off.
 
-On **Feed fuel level back to Torque (overrides 012F)**, **Corrected % (Chunk)** writes this fit's corrected percent onto Torque's stock Fuel Level (012F). That choice is the default.
-
-Add these to a Torque display:
-
-| Name | Short | Unit | ID |
-|---|---|---|---|
-| [FuelSmooth] Corrected % (chunk) | CorrChk | % | ffd018 |
-| [FuelSmooth] Tank size (chunk) | TankChk | gal or L | ffd01b |
-
-Until this fit has its own model, corrected percent is the smoothed percent (one to one with the gauge), and tank size is not written. A PID that is not written is left alone.
-
-## Band fit
-
-The green size line under **Learned tank size** reads **Band:** followed by this fit's own learned size in gallons, for example `Band: 16.4 gal`. Until this fit has its own size, it reads `Band: no size yet`.
-
-This fit is a smooth curve of fuel against gauge position. How smooth the curve is is chosen by testing the map with one drive left out at a time. It is refit at the end of each drive, then saved and loaded at startup. Corrected percent is this fit's fuel at the current gauge divided by this fit's full-to-empty capacity, so 0% and 100% match the gauge and an overall scale error cancels out.
-
-On **Feed fuel level back to Torque (overrides 012F)**, **Corrected % (Band)** writes this fit's corrected percent onto Torque's stock Fuel Level (012F). Until this fit has a value of its own, that choice writes the smoothed percent instead.
+**Export**, next to the vehicle profile, copies that vehicle's raw sessions, chains, curve, archived curves, Kalman model, shadow log, tank estimate, error chart, Auto-tune flag, and the profile with the VIN removed, plus an English prompt and format note.
 
 Add these to a Torque display:
 
 | Name | Short | Unit | ID |
 |---|---|---|---|
-| [FuelSmooth] Corrected % (band) | CorrBand | % | ffd012 |
-| [FuelSmooth] Tank size (band) | TankBand | gal or L | ffd01c |
+| [FuelSmooth] Smoothed Fuel Level | SmFuel | % | ffd001 |
+| [FuelSmooth] Corrected | Corr | % | ffd01e |
+| [FuelSmooth] Tank Est | TankEst | gal or L | ffd01f |
 
-Until this fit has its own size, corrected percent is the smoothed percent (one to one with the gauge), and tank size is not written. A PID that is not written is left alone.
+Corrected is the curve of the smoothed level. Tank Est is the display size described above. A PID that is not written is left alone.
 
-## Kalman fit
-
-The orange size line under **Learned tank size** reads **Kalman:** followed by this fit's own size in gallons. When the model has an uncertainty, the line includes it, for example `Kalman: 16.4 ± 0.3 gal`. With no size it reads `Kalman: no size yet`, or `Kalman: no size yet ± 0.3 gal` when only the uncertainty is known.
-
-This fit keeps a running estimate of the fuel in each percent of the gauge, updated once per drive. It also tracks how many different drives have covered each part of the gauge. Capacity is the fuel from empty to 98% of the gauge. It is refit at the end of each drive, then saved and loaded at startup. Corrected percent is this fit's fuel at the current gauge divided by that capacity, so 0% and 100% match the gauge and an overall scale error cancels out.
-
-On **Feed fuel level back to Torque (overrides 012F)**, **Corrected % (Kalman)** writes this fit's corrected percent onto Torque's stock Fuel Level (012F). Until this fit has a value of its own, that choice writes the smoothed percent instead.
-
-Add these to a Torque display:
-
-| Name | Short | Unit | ID |
-|---|---|---|---|
-| [FuelSmooth] Corrected % (kalman) | CorrKal | % | ffd015 |
-| [FuelSmooth] Tank size (kalman) | TankKal | gal or L | ffd01d |
-
-Until this fit has its own size, it is a one-to-one map: corrected percent is the smoothed percent. The fit then learns from there. Tank size (kalman) shows only this fit's own size. A PID that is not written is left alone.
-
-When a stored map for this fit cannot be read, a notification is posted once. The title is **Map refitting**. The text is "Fuel Smoothing is refitting a map for %1$s. That fit reads 1:1 until its refit finishes." `%1$s` is the profile name.
+When a stored Kalman file cannot be read, a notification is posted once. The title is **Map refitting**. The text is "Fuel Smoothing is refitting a map for %1$s. That fit reads 1:1 until its refit finishes." `%1$s` is the profile name. The gauge keeps using the curve already on disk.

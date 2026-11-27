@@ -25,8 +25,6 @@ internal data class FixFuelConfig(
     val activeTank: String = FixFuelPrefs.ACTIVE_TANK1,
     val selectPidName: String = "",
     val showFuelNotification: Boolean = true,
-    /** What the plugin feeds back into Torque's Fuel Level (012F). Default = previous behavior (corrected). */
-    val feed012f: FeedMode = FeedMode.CORRECTED,
     /** Optional phone-sensor diagnostic rows in the session sidecar ([SensorLog]); off by default. */
     val sensorLog: Boolean = false,
     /** Low-range data mode switch ([LowRange.KEY_MODE]); on by default (3 tanks per vehicle, then it stops). */
@@ -38,8 +36,6 @@ internal data class FixFuelConfig(
     /** Stored values that failed validation: pref key -> raw stored text. Runtime uses defaults for these. */
     val invalid: Map<String, String> = emptyMap(),
 ) {
-    val write012f: Boolean get() = feed012f != FeedMode.OFF
-
     val tank2Enabled: Boolean get() = extras.any { it.id == 2 }
     private val extra2: ExtraTank? get() = extras.firstOrNull { it.id == 2 }
     val sourceId2: String get() = extra2?.sourceId ?: FixFuelPrefs.DEFAULT_SOURCE_T2
@@ -63,7 +59,7 @@ internal object FixFuelPrefs {
      * Retired fill-detection settings (Fill jump % / Minimum fill %, Settling time). Never read; removed from the
      * prefs on the next save so a stored 25 % cannot steer anything. Thresholds are constants (FuelMath).
      */
-    private val RETIRED_KEYS = listOf("jump_pct", "fill_settle_sec")
+    private val RETIRED_KEYS = listOf("jump_pct", "fill_settle_sec", "write_012f", "feed_012f", "feed_012f_v2")
     const val KEY_TANK = "tank_gal"
     const val KEY_STATUS = "source_status"
     const val KEY_LIVE = "live_status"
@@ -76,29 +72,6 @@ internal object FixFuelPrefs {
     const val KEY_SELECT_PID = "select_pid_name"
     const val KEY_EXTRAS = "extra_tanks"
     const val KEY_SHOW_NOTICE = "show_fuel_notification"
-    const val KEY_WRITE_012F = "write_012f"
-    const val KEY_FEED_012F = "feed_012f"
-    /** Set once a stored CORRECTED feed has been kept as Chunk, ignoring primary_algo. */
-    const val KEY_FEED_V2 = "feed_012f_v2"
-
-    /** Stored mode, else the legacy checkbox (unchecked = OFF, checked/absent = CORRECTED). */
-    fun feedMode(stored: String?, legacyChecked: Boolean?): FeedMode =
-        FeedMode.entries.firstOrNull { it.name == stored } ?: if (legacyChecked == false) FeedMode.OFF else FeedMode.CORRECTED
-
-    /** A not-yet-migrated CORRECTED is Chunk. primary_algo is not read. */
-    fun migrateFeed(mode: FeedMode): FeedMode = if (mode == FeedMode.CORRECTED) FeedMode.CORRECTED else mode
-
-    /**
-     * Value written to 012F, or null for no write. Band and Kalman use the smoothed input when that map
-     * has no value. Chunk uses its own corrected percent.
-     */
-    fun feedValue(mode: FeedMode, smoothedPct: Double?, chunkPct: Double?, bandPct: Double?, kalmanPct: Double?): Double? = when (mode) {
-        FeedMode.OFF -> null
-        FeedMode.SMOOTHED -> smoothedPct?.takeIf { it.isFinite() }
-        FeedMode.CORRECTED -> chunkPct?.takeIf { it.isFinite() }
-        FeedMode.CORRECTED_BAND -> (bandPct?.takeIf { it.isFinite() } ?: smoothedPct?.takeIf { it.isFinite() })
-        FeedMode.CORRECTED_KALMAN -> (kalmanPct?.takeIf { it.isFinite() } ?: smoothedPct?.takeIf { it.isFinite() })
-    }
 
     const val KEY_FILL_ANCHOR = "fill_anchor_gal"
     const val KEY_SINCE_FILL = "since_fill_used_gal"
@@ -215,14 +188,6 @@ internal object FixFuelPrefs {
             lowRangePct = checked(p, KEY_LOW_PCT, DEFAULT_LOW_PCT, ::lowPctOk, invalid),
             lowTauSec = checked(p, KEY_LOW_TAU, DEFAULT_LOW_TAU, ::lowTauOk, invalid),
             lowNoiseMult = checked(p, KEY_LOW_NOISE, DEFAULT_LOW_NOISE, ::lowNoiseOk, invalid),
-            feed012f = run {
-                val m = feedMode(p.getString(KEY_FEED_012F, null), if (p.contains(KEY_WRITE_012F)) p.getBoolean(KEY_WRITE_012F, true) else null)
-                if (p.getBoolean(KEY_FEED_V2, false)) m else {
-                    val n = migrateFeed(m)
-                    if (migrateLegacy) p.edit().putString(KEY_FEED_012F, n.name).putBoolean(KEY_FEED_V2, true).apply()
-                    n
-                }
-            },
             invalid = invalid,
         )
     }
@@ -236,7 +201,6 @@ internal object FixFuelPrefs {
         activeTank: String = ACTIVE_TANK1,
         selectPidName: String = "",
         showFuelNotification: Boolean = true,
-        feed012f: FeedMode = FeedMode.CORRECTED,
         profileId: String = ProfileStore.activeId(ctx.filesDir),
         lowRangePct: Double = DEFAULT_LOW_PCT,
         lowTauSec: Double = DEFAULT_LOW_TAU,
@@ -254,9 +218,6 @@ internal object FixFuelPrefs {
             .putString(KEY_ACTIVE, normalizeActive(activeTank))
             .putString(KEY_SELECT_PID, selectPidName)
             .putBoolean(KEY_SHOW_NOTICE, showFuelNotification)
-            .putString(KEY_FEED_012F, feed012f.name)
-            .putBoolean(KEY_FEED_V2, true)
-            .putBoolean(KEY_WRITE_012F, feed012f != FeedMode.OFF)
         e.apply()
     }
 
@@ -373,16 +334,6 @@ internal object FixFuelPrefs {
             else -> raw.toIntOrNull()?.takeIf { it in 1..MAX_TANKS }?.toString() ?: ACTIVE_TANK1
         }
     }
-}
-
-/** Feed-back of fuel level into Torque's 012F slot. */
-/** Names are persisted (R8 keeps them): CORRECTED stays the Chunk feed; Band/Kalman added. */
-enum class FeedMode(val label: String) {
-    OFF(label = "Off"),
-    SMOOTHED(label = "Smoothed %"),
-    CORRECTED(label = "Corrected % (Chunk)"),
-    CORRECTED_BAND(label = "Corrected % (Band)"),
-    CORRECTED_KALMAN(label = "Corrected % (Kalman)"),
 }
 
 /** Tank size entry/display unit (per profile, profile.json "tankUnit"). Stored values are always gallons. */
