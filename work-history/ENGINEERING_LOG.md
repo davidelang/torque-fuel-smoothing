@@ -374,3 +374,7 @@ Every closed-part update is one full rebuild. Stops are gradient, step, cap 200,
 ## 2026-11-27 - One curve drives the gauge
 
 One curve drives the gauge. Kalman replaces it only while Auto-tune is on, and a load replaces it outright.
+
+## 2026-11-27 - Error chart and Corrected name
+
+The error chart plots gallons against the gauge, and the 012F card shows the Corrected name.
