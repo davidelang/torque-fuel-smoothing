@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "မသတ်မှတ်ရသေးသော မောင်းနှင်မှု %1$d ခု စောင့်နေသည်။ ယာဉ်တစ်စီးသို့ သတ်မှတ်ရန် စနစ်သတ်မှတ်စာမျက်နှာကို ဖွင့်ပါ။"
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "သိမ်းထားသော တိုင်ကီအရွယ်အစား"
   }
 ]

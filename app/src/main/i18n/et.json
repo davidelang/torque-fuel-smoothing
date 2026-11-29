@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d määramata sõitu ootab. Avage seadistusleht, et määrata need sõidukile."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "salvestatud paagi maht"
   }
 ]

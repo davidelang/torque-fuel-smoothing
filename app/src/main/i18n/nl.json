@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d niet-toegewezen rit(ten) wachten. Open de instelpagina om ze aan een voertuig toe te wijzen."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "opgeslagen tankinhoud"
   }
 ]

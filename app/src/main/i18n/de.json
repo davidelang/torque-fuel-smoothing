@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d nicht zugeordnete Fahrt(en) warten. Öffnen Sie die Einrichtungsseite, um sie einem Fahrzeug zuzuordnen."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "gespeicherte Tankgröße"
   }
 ]

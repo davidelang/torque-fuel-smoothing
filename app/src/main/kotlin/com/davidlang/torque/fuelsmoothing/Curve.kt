@@ -93,11 +93,15 @@ model-kalman.json is the Kalman model. It is not the live map by itself.
 
 auto-tune is the text on or off. A Kalman run does not change it. A load sets off.
 
-kalman-shadow.jsonl is one JSON line per Kalman run: time, version, g98, sd98, complete, publishable, distance from the curve that was active, auto-tune, tank estimate and method, and decision (promoted, held:auto-tune-off, held:not-publishable, or held:not-saved).
+kalman-shadow.jsonl is one JSON line per Kalman run: time, version, g98, sd98, complete, publishable, distance from the curve that was active, auto-tune, tank estimate and method, and decision (promoted, held:auto-tune-off, held:not-publishable, held:not-saved, or migrated for the line written when curve.json was first made from an existing Kalman model).
 
-tank-est.json is the tank estimate and its method (curve, kalman, or linear). It is not fed back into the gauge.
+tank-est.json is the tank estimate and its method (curve, kalman, linear, entered for the tank size stored in profile.json, or none). It is not fed back into the gauge.
 
-linearity.json is the error curve: for each hard burn chain, the gallon difference against the gauge level, plus the active curve and the latest Kalman fit sampled as percents.
+linearity.json is the error curve: for each hard burn chain, fuel burned minus the gallons a straight-line gauge expects (gauge percent change times the tank estimate / 100), against the gauge level, plus the active curve and the latest Kalman fit sampled as percents.
+
+fills.jsonl is one line per fuel add found by the burn chains: the session id and that session's first sample time in seconds.
+
+gap.txt is one line per session: the smoothed percent change while it was recorded (loggedPct), the change since the previous session ended (gapPct), and that change in gallons through the active curve and the tank estimate (gapGal, na when there is no tank estimate).
 """.trim()
 
     fun linear(): FuelCurve = FuelCurve(
@@ -143,32 +147,56 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
 
     /**
      * First start: a tank with no curve file gets one before the gauge publishes.
-     * Tank 1 with a publishable Kalman model keeps that shape and Auto-tune on.
-     * Every other case gets the linear curve and Auto-tune off.
+     * Tank 1 with a publishable Kalman model keeps that shape and Auto-tune on, and the shadow log gets a
+     * "migrated" line. Every other case gets the linear curve and Auto-tune off.
      * Old chunk, band, and raw-replay products are moved once into retired/.
+     * A missing tank-est.json (first start, before the first rollup) is written here, so Tank Est is
+     * there from the first drive.
      */
     fun ensure(dir: File): FuelCurve {
         dir.mkdirs()
         retireOnce(dir)
         val f = File(dir, FILE)
         if (f.isFile) {
-            parse(f.readText())?.let { return it }
+            val cur = parse(f.readText())
+            if (cur != null) {
+                if (!File(dir, EST).isFile) refreshDisplays(dir, cur)
+                return cur
+            }
             FsLog.w("FuelSmooth", "curve.json unreadable in ${dir.path}; gauge uses the linear curve in memory")
             return linear()
         }
         val tank = ProfileStore.tankNumber(dir)
         val model = if (tank <= 1) Kalman.loadModel(dir) else null
         val migrated = model?.let { fromKalman(it, System.currentTimeMillis(), profileIdOf(dir), fuelSourceOf(dir)) }
-        return if (migrated != null) {
+        return if (migrated != null && model != null) {
             writeNew(dir, migrated)
             setAutoTune(dir, true)
+            val est = refreshDisplays(dir, migrated)
+            appendShadow(dir, model, true, distance(migrated, model), true, est, "migrated")
+            FsLog.i("FuelSmooth", "curve migrated from Kalman tank=$tank g98=${model.g98} sd98=${model.sd98} " +
+                "tankEst=${est.gal} (${est.method})")
             migrated
         } else {
             val lin = linear()
             writeNew(dir, lin)
             setAutoTune(dir, false)
+            val est = refreshDisplays(dir, lin)
+            FsLog.i("FuelSmooth", "curve created linear tank=$tank tankEst=${est.gal} (${est.method})")
             lin
         }
+    }
+
+    /** Writes tank-est.json and linearity.json for [curve] from the stored Kalman model and burn chains. */
+    private fun refreshDisplays(dir: File, curve: FuelCurve): TankEst {
+        val model = Kalman.loadModel(dir)
+        val chains = BurnChains.load(dir)
+        val est = estimate(curve, model, chains, enteredGalOf(dir))
+        if (est.gal == null) FsLog.w("FuelSmooth", "Tank Est unknown in ${dir.path}: no curve size, Kalman fit, " +
+            "20% of hard burn chains, or stored tank size")
+        writeEst(dir, est)
+        writeLinearity(dir, curve, model, chains, est)
+        return est
     }
 
     fun read(dir: File): FuelCurve = ensure(dir)
@@ -208,7 +236,8 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         }
         val disk = Kalman.loadModel(dir)
         val chains = BurnChains.load(dir)
-        val est = estimate(active, disk, chains)
+        val est = estimate(active, disk, chains, enteredGalOf(dir))
+        if (est.gal == null) FsLog.w("FuelSmooth", "Tank Est unknown in ${dir.path} after the Kalman run")
         writeEst(dir, est)
         val chartModel = attempted ?: disk
         writeLinearity(dir, active, chartModel, chains, est)
@@ -227,13 +256,18 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         return hit.second
     }
 
-    fun estimate(curve: FuelCurve, kalman: Kalman.Model?, chains: List<BurnChains.Chain>): TankEst {
+    /**
+     * Tank Est: the curve's usableGal, else a publishable Kalman g98, else a linear estimate from hard burn
+     * chains covering at least 20 % of the gauge, else [enteredGal] (the tank size stored in profile.json).
+     */
+    fun estimate(curve: FuelCurve, kalman: Kalman.Model?, chains: List<BurnChains.Chain>, enteredGal: Double? = null): TankEst {
         curve.usableGal?.takeIf { it.isFinite() && it > 0.0 }?.let { return TankEst(it, "curve") }
         if (Kalman.publishable(kalman)) return TankEst(kalman!!.g98, "kalman")
         val hard = chains.filter { it.gapPct == 0.0 && it.spanPct > 0.0 && it.burnedGal.isFinite() }
         val span = hard.sumOf { it.spanPct }
         val burn = hard.sumOf { it.burnedGal }
         if (span >= 20.0 && burn > 0.0) return TankEst(100.0 * burn / span, "linear")
+        enteredGal?.takeIf { it.isFinite() && it > 0.0 }?.let { return TankEst(it, "entered") }
         return TankEst(null, "none")
     }
 
@@ -312,6 +346,8 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
             copyIf(File(src, EST), File(dst, EST))
             copyIf(File(src, LINEARITY), File(dst, LINEARITY))
             copyIf(File(src, AUTO), File(dst, AUTO))
+            copyIf(File(src, ProfileStore.FILLS), File(dst, ProfileStore.FILLS))
+            copyIf(File(src, ProfileStore.GAP), File(dst, ProfileStore.GAP))
             val curves = File(src, "curves")
             if (curves.isDirectory) copyTree(curves, File(dst, "curves"), emptyMap())
             val raw = File(src, "raw")
@@ -402,10 +438,9 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         if (gal != null) {
             for (c in chains) {
                 if (c.gapPct != 0.0 || c.spanPct <= 0.0) continue
-                val a = percent(curve, c.startPct)
-                val b = percent(curve, c.endPct)
-                if (!a.isFinite() || !b.isFinite()) continue
-                val span = abs(a - b)
+                // Baseline is a straight-line gauge: gauge % change x Tank Est, not the active curve.
+                if (!c.startPct.isFinite() || !c.endPct.isFinite()) continue
+                val span = abs(c.startPct - c.endPct)
                 val expected = span * gal / 100.0
                 val diff = c.burnedGal - expected
                 if (!diff.isFinite()) continue
@@ -600,6 +635,18 @@ linearity.json is the error curve: for each hard burn chain, the gallon differen
         val parts = dir.absoluteFile.invariantSeparatorsPath.split('/').filter { it.isNotEmpty() }
         val i = parts.indexOf("profiles")
         return if (i >= 0 && i + 1 < parts.size) parts[i + 1] else null
+    }
+
+    /** Tank 1's stored tank size (profile.json tankGal), or null. Extra tanks have none here. */
+    private fun enteredGalOf(dir: File): Double? {
+        if (ProfileStore.tankNumber(dir) > 1) return null
+        val f = File(dir, "profile.json")
+        if (!f.isFile) return null
+        val o = runCatching { JSONObject(f.readText()) }
+            .onFailure { FsLog.w("FuelSmooth", "profile.json unreadable in ${dir.path}: ${it.message}") }
+            .getOrNull() ?: return null
+        if (!o.has("tankGal") || o.isNull("tankGal")) return null
+        return o.optString("tankGal", "").trim().toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 }
     }
 
     private fun fuelSourceOf(dir: File): String? {

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d net tawiisde rit(en) wachtsje. Iepenje de ynstelside om se oan in auto ta te wizen."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "bewarre tankgrutte"
   }
 ]

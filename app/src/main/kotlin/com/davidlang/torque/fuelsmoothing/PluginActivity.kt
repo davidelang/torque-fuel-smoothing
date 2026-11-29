@@ -1468,6 +1468,7 @@ class PluginActivity : AppCompatActivity() {
         "curve" -> S("curve")
         "kalman" -> S("kalman")
         "linear" -> S("linear")
+        "entered" -> S("saved tank size")
         else -> S("none")
     }
 

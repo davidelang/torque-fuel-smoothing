@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "Kuhambo olungabiwe olungu-%1$d olulindile. Vula ikhasi lokusetha ukuze ulunikeze imoto."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "usayizi wethangi ogciniwe"
   }
 ]

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d pemanduan belum ditetapkan sedang menunggu. Buka halaman persediaan untuk menetapkannya kepada kenderaan."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "saiz tangki disimpan"
   }
 ]

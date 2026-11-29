@@ -376,6 +376,8 @@ internal object ProfileStore {
      * Does not call FuelMath.estimateUsable.
      */
     const val ROLLUP_SIG = "rollup.sig"
+    const val FILLS = "fills.jsonl"
+    const val GAP = "gap.txt"
     private const val ROLLUP_SUMMARY = "rollup-summary.txt"
     private const val SUMMARY_MAX = 300
 
@@ -416,7 +418,7 @@ internal object ProfileStore {
                 }
             }
             if (RollupCache.enabled && files.isNotEmpty() && sigFile.isFile && File(dir, Curve.FILE).isFile &&
-                File(dir, BurnChains.FILE).isFile && sigFile.readText() == sig) {
+                File(dir, BurnChains.FILE).isFile && File(dir, GAP).isFile && sigFile.readText() == sig) {
                 val stored = storedSummary(File(dir, ROLLUP_SUMMARY))
                 if (stored != null) {
                     runCatching { FsLog.i("FuelSmooth", "rollup skipped: no new or changed raw sessions (${files.size})") }
@@ -493,6 +495,7 @@ internal object ProfileStore {
                 "maxHardGal=${chains.filter { it.hard }.maxOfOrNull { it.burnedGal }?.let { "%.1f".format(it) } ?: "na"}")
         }.onFailure { FsLog.w("FuelSmooth", "burn chains failed; keeping ${BurnChains.FILE}: ${it.message}") }
         Curve.onKalmanRun(dir, fit)
+        writeFillsAndGap(dir, sessions)
         val drives = File(dir, "drives.jsonl")
         if (sessions.isNotEmpty()) {
             drives.writeText("")
@@ -509,6 +512,45 @@ internal object ProfileStore {
         val line = summaryLine(dir, sessions, rawFiles, prevSig)
         AtomicFile.write(File(dir, ROLLUP_SUMMARY), line)
         return line
+    }
+
+    /**
+     * fills.jsonl: one line per burn-chain rise (fuel added), with the session it starts in.
+     * gap.txt: per session, the logged smoothed change, the change since the previous session ended, and that
+     * change in gallons through the active curve and Tank Est (na without a Tank Est).
+     */
+    private fun writeFillsAndGap(dir: File, sessions: List<FuelSession>) {
+        val ss = sessions.filter { it.t.isNotEmpty() }.sortedBy { it.t.first() }
+        val fills = StringBuilder()
+        for (c in BurnChains.load(dir)) {
+            if (c.startedBy != "rise") continue
+            val t = c.t0Ms / 1000.0
+            val s = ss.firstOrNull { t >= it.t.first() - 1.0 && t <= it.t.last() + 1.0 }
+            if (s == null) {
+                FsLog.w("FuelSmooth", "fill at t0=${c.t0Ms} matches no stored session in ${dir.path}; not in $FILLS")
+                continue
+            }
+            fills.append("{\"sessionId\":").append(jsonString(s.name)).append(",\"t\":").append(s.t.first()).append("}\n")
+        }
+        AtomicFile.write(File(dir, FILLS), fills.toString())
+        val curve = Curve.read(dir)
+        val tankGal = Curve.readEst(dir).gal
+        val gap = StringBuilder()
+        var prevEnd: Double? = null
+        for (s in ss) {
+            val start = s.sm.firstOrNull { it.isFinite() } ?: continue
+            val end = s.sm.lastOrNull { it.isFinite() } ?: continue
+            val gapPct = if (prevEnd == null) 0.0 else prevEnd - start
+            val gapGal = when {
+                prevEnd == null -> "0.0"
+                tankGal == null -> "na"
+                else -> ((Curve.percent(curve, prevEnd) - Curve.percent(curve, start)) * tankGal / 100.0).toString()
+            }
+            gap.append("session ").append(s.name).append(" loggedPct=").append(start - end)
+                .append(" gapPct=").append(gapPct).append(" gapGal=").append(gapGal).append('\n')
+            prevEnd = end
+        }
+        AtomicFile.write(File(dir, GAP), gap.toString())
     }
 
     /** One line, no newline, at most [SUMMARY_MAX] characters. A missing model field is the token na. */

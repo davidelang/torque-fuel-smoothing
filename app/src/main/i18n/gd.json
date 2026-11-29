@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d turas gun sònrachadh a’ feitheamh. Fosgail an duilleag shuidhichidh gus an sònrachadh do charbad."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "meud tanca air a shàbhaladh"
   }
 ]

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "มีการขับที่ยังไม่กำหนด %1$d รายการรออยู่ เปิดหน้าตั้งค่าเพื่อกำหนดให้ยานพาหนะ"
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "ขนาดถังที่บันทึกไว้"
   }
 ]

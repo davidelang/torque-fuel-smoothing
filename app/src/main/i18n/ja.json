@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "未割り当ての走行が %1$d 件待っています。設定ページを開いて車両に割り当ててください。"
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "保存されたタンク容量"
   }
 ]

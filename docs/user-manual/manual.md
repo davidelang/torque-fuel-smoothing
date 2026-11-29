@@ -98,9 +98,9 @@ A **"No fuel level this drive"** notification means the fuel source gave no usab
 
 ## Learned tank size
 
-There is no tank size to enter in the plugin. One curve per tank drives the gauge. A linear curve matches the smoothed level one to one. **Auto-tune**, while on, lets a newly saved publishable Kalman fit replace that curve. Turning Auto-tune on does not apply a fit that already finished. **Load linear curve** and **Import** replace the curve and turn Auto-tune off. **Tank Est** is a display of size (from the curve, else a publishable Kalman fit, else a linear estimate from hard burn chains). It does not move the gauge.
+There is no tank size to enter in the plugin. One curve per tank drives the gauge. A linear curve matches the smoothed level one to one. **Auto-tune**, while on, lets a newly saved publishable Kalman fit replace that curve. Turning Auto-tune on does not apply a fit that already finished. **Load linear curve** and **Import** replace the curve and turn Auto-tune off. **Tank Est** is a display of size (from the curve, else a publishable Kalman fit, else a linear estimate from hard burn chains, else a tank size saved by an earlier version). It does not move the gauge.
 
-Under **Curve**, the setup page shows the curve kind and version, the Auto-tune switch, Tank Est and its method, above-100% and reserve fuel when the curve has them, the low-smooth trigger when it is set, and the error chart stored for that tank. The chart's horizontal axis is gauge percent. It draws the active curve, the latest Kalman fit, and the gallon error of hard burn chains against Tank Est. Enter your tank size in the Torque vehicle profile, where Torque uses it for its own fuel remaining and distance to empty.
+Under **Curve**, the setup page shows the curve kind and version, the Auto-tune switch, Tank Est and its method, above-100% and reserve fuel when the curve has them, the low-smooth trigger when it is set, and the error chart stored for that tank. The chart's horizontal axis is gauge percent. It draws the active curve, the latest Kalman fit, and, for each hard burn chain, the gallons burned minus what a straight-line gauge of Tank Est size expects. Enter your tank size in the Torque vehicle profile, where Torque uses it for its own fuel remaining and distance to empty.
 
 ![Size lines and chart](images/phone/fits.jpg)
 
@@ -170,7 +170,7 @@ One curve per tank maps the smoothed level to the published corrected percent. A
 
 While **Auto-tune** is on, a Kalman fit that was saved and is publishable replaces the curve. A fit the fitter refuses to save does not. Turning the switch on writes only the Auto-tune flag. If the current curve was imported, the switch asks you to confirm before it turns on. Cancel leaves it off.
 
-**Export**, next to the vehicle profile, copies that vehicle's raw sessions, chains, curve, archived curves, Kalman model, shadow log, tank estimate, error chart, Auto-tune flag, and the profile with the VIN removed, plus an English prompt and format note.
+**Export**, next to the vehicle profile, copies that vehicle's raw sessions, chains, curve, archived curves, Kalman model, shadow log, tank estimate, error chart, fills, gaps, Auto-tune flag, and the profile with the VIN removed, plus an English prompt and format note.
 
 Add these to a Torque display:
 

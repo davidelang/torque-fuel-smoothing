@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d udhëtime të pacaktuara presin. Hapni faqen e konfigurimit për t’i caktuar te një automjet."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "madhësia e ruajtur e depozitës"
   }
 ]

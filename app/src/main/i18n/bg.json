@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d неприсвоени пътувания чакат. Отворете страницата за настройка, за да ги присвоите на автомобил."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "запазен обем на резервоара"
   }
 ]

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d cursa(s) betg attribuida(s) spetgan. Avra la pagina da configuraziun per las attribuir ad in vehichel."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "grondezza dal tanc memorisada"
   }
 ]

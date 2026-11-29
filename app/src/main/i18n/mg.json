@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d dia tsy voatondro no miandry. Sokafy ny pejy fametrahana mba hanondroana azy ireo amin'ny fiara."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "haben'ny fitoeran-tsolika voatahiry"
   }
 ]

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "Njem %1$d a na-ekenweghị na-eche. Mepee ibe ntọala iji kenye ha n’ụgbọala."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "nha tank echekwara"
   }
 ]

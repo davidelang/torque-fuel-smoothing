@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d न नेमलेल्या ड्राइव्ह प्रतीक्षेत आहेत. त्या वाहनाला नेमण्यासाठी सेटअप पान उघडा."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "जतन केलेला टाकीचा आकार"
   }
 ]

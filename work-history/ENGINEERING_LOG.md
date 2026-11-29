@@ -378,3 +378,10 @@ One curve drives the gauge. Kalman replaces it only while Auto-tune is on, and a
 ## 2026-11-27 - Error chart and Corrected name
 
 The error chart plots gallons against the gauge, and the 012F card shows the Corrected name.
+
+## 2026-11-29 - vc41 gaps from the 11-29 drives
+
+- 012F readback runs 5 s after the first Corrected publish. It logs the feed (custom PID id and curve kind), the last and previous Corrected values, Smoothed, and a verdict (matches-corrected, matches-smoothed, blank, or MISMATCH). Anything but a match is a W line that names the equation id. On 11-29 Torque's 012F stayed at 54.8158 because the custom PID still read [f98567].
+- linearity.json uses a straight-line gauge baseline (gauge % change x Tank Est), not the active curve.
+- Rollup writes fills.jsonl (burn-chain rises) and gap.txt (gallons through the active curve and Tank Est) again, so the profile notice has content. A missing gap.txt forces a full rollup. Export for AI includes both files.
+- Migration from Kalman writes a "migrated" shadow line. ensure() writes tank-est.json and linearity.json when missing, so Tank Est is there on the first drive. The Tank Est fallback ends with profile.json tankGal ("entered"). A plain disconnect no longer blanks Tank Est.

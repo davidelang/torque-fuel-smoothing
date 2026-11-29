@@ -163,8 +163,14 @@ class PluginService : Service() {
     private val setPidResults = HashMap<String, String>()
     /** Diagnostics only: bumped per connection so a pending stock-slot read-back from an old connection is dropped. */
     private var stockReadbackGen = 0
+    /** Last and previous Corrected values published this connection: what Torque's 012F should read back. */
     private var stockLastSent: Float = Float.NaN
+    private var stockPrevSent: Float = Float.NaN
+    private var stockLastSmoothed: Float = Float.NaN
+    /** What feeds 012F now: the Corrected PID through the user's Torque custom PID (no direct 012F write). */
     private var stockLastFeed: String = ""
+    /** Torque id of [Pids.PLUGIN_CORRECTED] from the inventory, or null until Torque lists it. */
+    private var correctedTorqueId: String? = null
     private var lastNoticeText: String? = null
     private var lastNoticeChannel: String? = null
     /** Flow units fixed for the open session; null until the first flow read of a session. */
@@ -700,10 +706,6 @@ class PluginService : Service() {
         ecuFuelResolved = true
         FsLog.i(TAG, "ecu 012F slot name=$ecuLevelName pid=${pid ?: "none"} write=never")
         noteCorrectedPid(t)
-        if (readbackArmedGen != stockReadbackGen) {
-            readbackArmedGen = stockReadbackGen
-            scheduleStockReadback(Float.NaN, "none")
-        }
     }
 
     /** Torque id of the Corrected PID, for the settings override card. Unknown until the inventory lists it. */
@@ -719,7 +721,9 @@ class PluginService : Service() {
             }
         }
         val f = File(filesDir, Curve.CORRECTED_PID_FILE)
+        correctedTorqueId = id
         if (id == null) {
+            FsLog.w(TAG, "Torque does not list ${Pids.PLUGIN_CORRECTED} yet; 012F override equation id unknown")
             if (f.isFile) f.delete()
             return
         }
@@ -1040,7 +1044,7 @@ class PluginService : Service() {
             runCatching { diagnosticCapture.row(row.put("correctedPct", num(corrected))) }
         }
         publishSmoothed(t, smoothed)
-        if (corrected.isFinite()) setPluginPid(t, Pids.PLUGIN_CORRECTED, corrected.toFloat())
+        if (corrected.isFinite()) publishCorrected(t, corrected.toFloat(), "curve=${curveFor(1).kind}")
         publishTankEst(t)
         updatePresence(statusText())
     }
@@ -1090,7 +1094,7 @@ class PluginService : Service() {
     private fun onEcuAway() {
         stopVehicleProbe("disconnected")
         closeSession() // close under the previous physical owner before invalidating identity
-        torque?.let { invalidateVehicleOutputs(it) }
+        torque?.let { invalidateVehicleOutputs(it, keepTankEst = true) }
         profileSelectionReady = false
         torqueProfileCheckedMs = 0L
         identity = null
@@ -1157,7 +1161,7 @@ class PluginService : Service() {
         val note = sel.vinNote
         if (sel.created) FsLog.i(TAG, "profile created $next for Torque profile '$torqueName'")
         if (note.isNotBlank()) FsLog.w(TAG, "profile $next: identity mismatch")
-        val gapFile = File(ProfileStore.profileDir(filesDir, next), "gap.txt")
+        val gapFile = File(ProfileStore.profileDir(filesDir, next), ProfileStore.GAP)
         val gap = if (gapFile.isFile) gapFile.readText() else ""
         File(filesDir, "profile-notice.txt").writeText(if (note.isBlank()) gap else note)
         // ECU identity is read one bus command per poll tick (never a burst), then decided in finishIdentity().
@@ -2014,8 +2018,13 @@ class PluginService : Service() {
         }
     }
 
-    private fun invalidateVehicleOutputs(t: ITorqueService) {
+    /**
+     * [keepTankEst]: a plain disconnect leaves Tank Est in Torque (it is a size, not a live reading). The next
+     * connection blanks it again until the vehicle is confirmed.
+     */
+    private fun invalidateVehicleOutputs(t: ITorqueService, keepTankEst: Boolean = false) {
         for (pid in Pids.allOutputs(cfg.extras.map { it.id })) {
+            if (keepTankEst && pid.name == Pids.PLUGIN_TANK_EST) continue
             setPluginPid(t, pid, Float.NaN)
         }
         // Withdraw only our own previous stock-slot feedback; this is Torque cache metadata,
@@ -2034,12 +2043,29 @@ class PluginService : Service() {
      */
     private fun publishPending(t: ITorqueService, rt: TankRt, smoothed: Double) {
         publishSmoothed(t, smoothed)
-        if (smoothed.isFinite()) setPluginPid(t, Pids.PLUGIN_CORRECTED, smoothed.toFloat())
+        if (smoothed.isFinite()) publishCorrected(t, smoothed.toFloat(), "pending=smoothed")
         updatePresence(statusText())
     }
 
     private fun publishSmoothed(t: ITorqueService, smoothed: Double) {
-        setPluginPid(t, Pids.PLUGIN_SMOOTHED, LevelScale.display(smoothed, levelUnit(1)).toFloat())
+        val v = LevelScale.display(smoothed, levelUnit(1)).toFloat()
+        setPluginPid(t, Pids.PLUGIN_SMOOTHED, v)
+        if (v.isFinite()) stockLastSmoothed = v
+    }
+
+    /**
+     * Writes Corrected and remembers it for the 012F readback. The first Corrected of a connection arms the
+     * one readback, [STOCK_READBACK_MS] later.
+     */
+    private fun publishCorrected(t: ITorqueService, value: Float, input: String) {
+        setPluginPid(t, Pids.PLUGIN_CORRECTED, value)
+        stockPrevSent = stockLastSent
+        stockLastSent = value
+        stockLastFeed = "customPid=[${correctedTorqueId ?: "unknown"}] $input"
+        if (readbackArmedGen != stockReadbackGen) {
+            readbackArmedGen = stockReadbackGen
+            scheduleStockReadback(value, stockLastFeed)
+        }
     }
 
     /** Tank Est from tank-est.json, display and PID only. Not written while identity is pending. */
@@ -2055,12 +2081,14 @@ class PluginService : Service() {
         setPidResults.clear()
         stockReadbackGen++
         stockLastSent = Float.NaN
+        stockPrevSent = Float.NaN
+        stockLastSmoothed = Float.NaN
         stockLastFeed = ""
     }
 
     /**
-     * Diagnostics only, once per connection: [STOCK_READBACK_MS] after the first stock fuel-level write, read the
-     * stock slot back from Torque and log it next to what was sent. Changes nothing.
+     * Diagnostics only, once per connection: [STOCK_READBACK_MS] after the first Corrected publish, read Torque's
+     * 012F back and log it with a verdict against the Corrected value last published. Changes nothing.
      */
     private fun scheduleStockReadback(firstSent: Float, firstFeed: String) {
         val gen = stockReadbackGen
@@ -2073,10 +2101,33 @@ class PluginService : Service() {
             }
             val pids = listOfNotNull(STOCK_012F_PID, ecuLevelPid).distinctBy { it.lowercase() }
             for (pid in pids) {
-                FsLog.i(TAG, "012F readback pid=$pid name=$ecuLevelName feed=$stockLastFeed lastSent=$stockLastSent " +
-                    "firstSent=$firstSent firstFeed=$firstFeed afterMs=$STOCK_READBACK_MS ${describeReadback(t, pid)}")
+                val verdict = readbackVerdict(t, pid)
+                val line = "012F readback pid=$pid name=$ecuLevelName feed=$stockLastFeed lastSent=$stockLastSent " +
+                    "prevSent=$stockPrevSent smoothed=$stockLastSmoothed firstSent=$firstSent firstFeed=$firstFeed " +
+                    "afterMs=$STOCK_READBACK_MS verdict=$verdict ${describeReadback(t, pid)}"
+                if (verdict == READBACK_MATCH) FsLog.i(TAG, line)
+                else FsLog.w(TAG, "$line; 012F does not follow Corrected: set the Torque custom PID equation to " +
+                    "[${correctedTorqueId ?: "Corrected id"}] with Override = Fuel Level 012F")
             }
         }, STOCK_READBACK_MS)
+    }
+
+    /**
+     * 012F against Corrected: matches Corrected (within [READBACK_TOL] of the last or previous Corrected sent),
+     * matches Smoothed, blank (no value, 0 with update time 0, or a read error), or mismatch.
+     */
+    private fun readbackVerdict(t: ITorqueService, pid: String): String {
+        val v = runCatching { t.getPIDValuesAsDouble(arrayOf(pid))?.firstOrNull() }
+            .onFailure { FsLog.w(TAG, "012F readback value read failed for $pid: ${it.javaClass.simpleName}: ${it.message}") }
+            .getOrNull()
+        val u = runCatching { t.getPIDUpdateTime(arrayOf(pid))?.firstOrNull() }
+            .onFailure { FsLog.w(TAG, "012F readback update time read failed for $pid: ${it.javaClass.simpleName}: ${it.message}") }
+            .getOrNull()
+        if (v == null || !v.isFinite() || (v == 0.0 && (u == null || u == 0L))) return READBACK_BLANK
+        fun near(x: Float) = x.isFinite() && kotlin.math.abs(v - x) <= READBACK_TOL
+        if (near(stockLastSent) || near(stockPrevSent)) return READBACK_MATCH
+        if (near(stockLastSmoothed)) return READBACK_SMOOTHED
+        return READBACK_MISMATCH
     }
 
     /** Raw read-back of one PID for the log: both Torque getters and the update time, each as returned (null/NaN/missing/error). */
@@ -3092,6 +3143,11 @@ class PluginService : Service() {
         private const val ECU_FUEL_NAME = "Fuel Level (From Engine ECU)"
         private const val STOCK_012F_PID = "2f,0"
         private const val STOCK_READBACK_MS = 5_000L
+        private const val READBACK_TOL = 0.1
+        private const val READBACK_MATCH = "matches-corrected"
+        private const val READBACK_SMOOTHED = "matches-smoothed"
+        private const val READBACK_BLANK = "blank"
+        private const val READBACK_MISMATCH = "MISMATCH"
 
         @Volatile
         var isRunning: Boolean = false

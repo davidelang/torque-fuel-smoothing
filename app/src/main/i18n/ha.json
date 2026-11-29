@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "Tafiyoyi %1$d da ba a sanya ba suna jira. Buɗe shafin saiti don sanya su ga abin hawa."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "girman tanki da aka ajiye"
   }
 ]

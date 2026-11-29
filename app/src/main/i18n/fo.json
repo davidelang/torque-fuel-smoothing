@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d ótillutað ferð(ir) bíða. Lat uppsetingarsíðuna upp fyri at tilluta tær einum akfari."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "goymd tangastødd"
   }
 ]

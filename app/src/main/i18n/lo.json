@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "ການຂັບຂີ່ທີ່ຍັງບໍ່ໄດ້ກຳນົດ %1$d ກຳລັງລໍຖ້າ. ເປີດໜ້າຕັ້ງຄ່າເພື່ອກຳນົດໃຫ້ພາຫະນະ."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "ຂະໜາດຖັງທີ່ບັນທຶກໄວ້"
   }
 ]

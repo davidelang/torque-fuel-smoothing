@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "미지정 주행 %1$d건이 대기 중입니다. 설정 페이지를 열어 차량에 지정하세요."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "저장된 탱크 용량"
   }
 ]

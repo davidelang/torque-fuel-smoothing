@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d esleitu gabeko bidaia zain. Ireki konfigurazio-orria ibilgailu bati esleitzeko."
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "gordetako depositu-tamaina"
   }
 ]

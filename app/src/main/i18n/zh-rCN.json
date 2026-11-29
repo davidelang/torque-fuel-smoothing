@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "有 %1$d 次未指定的行驶在等待。请打开设置页，把它们指定给一辆车。"
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "已保存的油箱容量"
   }
 ]

@@ -843,5 +843,10 @@
     "key": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "source": "%1$d unassigned drive(s) waiting. Open the setup page to assign them to a vehicle.",
     "text": "%1$d नतोकिइएका ड्राइभ पर्खिरहेका छन्। तिनीहरूलाई सवारीमा तोक्न सेटअप पृष्ठ खोल्नुहोस्।"
+  },
+  {
+    "key": "saved tank size",
+    "source": "saved tank size",
+    "text": "सुरक्षित गरिएको ट्याङ्कीको आकार"
   }
 ]
