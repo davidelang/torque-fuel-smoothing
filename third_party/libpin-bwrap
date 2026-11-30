@@ -18,7 +18,7 @@
 # Env:
 #   LIBPIN_NO_BWRAP=1          skip sandbox (run bare)
 #   LIBPIN_BWRAP_DEBUG=1       print bwrap argv
-LIBPIN_VERSION=2026.10.24
+LIBPIN_VERSION=2026.11.30
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

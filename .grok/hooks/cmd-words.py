@@ -10,7 +10,8 @@ after VAR=value words and the wrappers env/nohup/time/exec/command/nice/sudo/tim
   build COMMAND          exit 1 when a command word is build_app or commit-build (any path), else 0
   git-commit COMMAND     exit 1 when a command word is git and its subcommand is add or commit, else 0
   channel-watch COMMAND  print "PLAN<TAB>NODE<TAB>stop|arm" for each run of cursor-channel-watch
-                         (any path) with its first two arguments; nothing when there is none
+                         (any path): [PLAN] NODE [--stop]; PLAN is empty when only NODE is
+                         given; nothing when there is none
 An unparsable command (unbalanced quotes) exits 2 with the reason on stderr.
 """
 import os
@@ -101,8 +102,15 @@ def main():
     if mode == "git-commit":
         sys.exit(1 if any(os.path.basename(c[0]) == "git" and git_subcommand(c) in ("add", "commit") for c in cmds) else 0)
     for c in cmds:
-        if os.path.basename(c[0]) == "cursor-channel-watch" and len(c) >= 3:
-            print("%s\t%s\t%s" % (c[1], c[2], "stop" if len(c) > 3 and c[3] == "--stop" else "arm"))
+        if os.path.basename(c[0]) != "cursor-channel-watch":
+            continue
+        args, act = c[1:], "arm"
+        if args and args[-1] == "--stop":
+            args, act = args[:-1], "stop"
+        if len(args) == 1:
+            args = [""] + args
+        if len(args) == 2:
+            print("%s\t%s\t%s" % (args[0], args[1], act))
 
 
 main()

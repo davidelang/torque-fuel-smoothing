@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# cursor-channel-watch PLAN NODE : channel watch for cursor-agent and agy. Use only when David
-# names the plan/node (docs/rules/channel.md).
+# cursor-channel-watch [PLAN] NODE : channel watch for cursor-agent (the /channel skill in
+# .cursor/skills/channel). Use only when David names the node (docs/rules/channel.md).
 # Run it as a BACKGROUND shell (block_until_ms: 0). cursor-agent wakes an idle agent only
 # when a background shell FINISHES (output alone wakes nothing), so this command ENDS as soon
-# as a message is waiting: its last line is FILE <path>. The agent handles that file, rm's it,
-# and starts this same command again. A detached re-arm loop owns channel-arm (it survives
-# cursor killing background shells, reported after ~4 min); this process only reads its log,
-# so if cursor kills it, start it again (a waiting FILE is shown again at once). The stop hook
-# (.cursor/lib/cursor-hooks.sh stop) also checks the log and wakes the agent, but only in
-# the conversation that ran this wrapper (its posttool hook records the arming).
+# as a message this conversation has not been shown is waiting: its last line is FILE <path>.
+# The agent handles that file as the --whatineedtoknow header says and starts this same
+# command again. A detached re-arm loop owns channel-arm (it survives cursor killing
+# background shells, reported after ~4 min); this process only reads its log, so if cursor
+# kills it, start it again (a FILE it had not printed yet is printed at once).
+# Shown once per conversation: channel-arm prints every message still in the inbox each time
+# it starts, so a FILE line ends this command only if this conversation was not shown that
+# message yet, or if it is channel-arm's reminder (the oldest message left after a later one
+# was taken; deliver log again=1). A message the agent leaves does not end it again; a PING,
+# a STOP or a reply that arrives later does. The state is channel-KEY.shown-<conversation> in
+# the watch state dir below (.cursor/lib/cursor-channel-shown.sh). The conversation is the one
+# cursor-hooks.sh pretool wrote to channel-KEY.cid just before this command ran; a new
+# conversation (/new) is shown every message again. The stop hook
+# (.cursor/lib/cursor-hooks.sh stop) uses the same state to wake the agent for a message not
+# yet shown, only in the conversation that ran this wrapper (its posttool hook records it).
 # channel-arm is exactly third_party/agent-coordination-tickets/artifact/channel-arm
 # under the repo root; there is no other location. The loop re-arms only when
 # channel-arm was killed by a signal; any other exit (an error, or
@@ -27,23 +36,31 @@
 #    only the current loop's end ends this command.
 #  - FILE is printed only if that file is still in the inbox; channel-arm moves a PONG to
 #    nodes/NODE/pong-* in the same pass that lists the inbox, so a PONG is never a FILE.
-#    Every wrapper waiting on the node prints the same FILE (at least once, never lost);
-#    the agent rm's it, and a FILE that is already gone is skipped.
-#   --stop   end the re-arm loop for PLAN NODE
+#    A wrapper of another conversation waiting on the node prints the same FILE. Two
+#    wrappers of one conversation: at least one prints it (never lost; both may, since the
+#    shown state is rewritten by rename, not locked); a FILE that is already gone is skipped.
+#   --stop   end the re-arm loop for [PLAN] NODE
 set -uo pipefail
-[[ $# -ge 2 ]] || { echo "usage: $0 PLAN NODE [--stop]" >&2; exit 2; }
-plan="$1" node="$2" mode="${3:-}"
+usage() { echo "usage: $0 [PLAN] NODE [--stop]" >&2; exit 2; }
+mode=""
+if [[ $# -ge 1 && "${!#}" == --stop ]]; then mode=--stop; set -- "${@:1:$(($# - 1))}"; fi
+case $# in
+  1) plan="" node="$1" ;;
+  2) plan="$1" node="$2" ;;
+  *) usage ;;
+esac
+[[ -n "$node" && "$node" != -* ]] || usage
 top="$(git -C "${GROK_PROMPT_ROOT:-.}" rev-parse --show-toplevel 2>/dev/null || git rev-parse --show-toplevel)" || { echo "cursor-channel-watch: run it inside the project repo" >&2; exit 1; }
-if [[ "$plan" != /* && ! -f "$top/$plan" && -f "$plan" ]]; then
+if [[ -n "$plan" && "$plan" != /* && ! -f "$top/$plan" && -f "$plan" ]]; then
   plan="$(cd "$(dirname "$plan")" && pwd)/$(basename "$plan")"
 fi
 cd "$top" || { echo "cursor-channel-watch: cannot cd to $top" >&2; exit 1; }
 arm="$top/third_party/agent-coordination-tickets/artifact/channel-arm"
 blocked() { echo "STATUS: BLOCKED channel artifact missing/too old in third_party/agent-coordination-tickets/artifact ($1)"; exit 1; }
 [[ -x "$arm" ]] || blocked "no $arm"
-[[ "$("$arm" "$plan" "$node" --whatineedtoknow | head -n 1)" == "how to act:" ]] || blocked "no how-to-act header"
+[[ "$("$arm" ${plan:+"$plan"} "$node" --whatineedtoknow | head -n 1)" == "how to act:" ]] || blocked "no how-to-act header"
 command -v inotifywait >/dev/null 2>&1 || { echo "WATCH-ENDED inotifywait (inotify-tools) not installed"; exit 1; }
-# State (log, pid) in the project's sandbox_dir, per user, the same dir cursor-hooks.sh reads;
+# State (log, pid, conversation, shown) in the project's sandbox_dir, per user, the same dir cursor-hooks.sh reads;
 # never /tmp. GROK_PROMPT_ROOT is the root the hooks use; without it, this repo's top.
 sroot="${GROK_PROMPT_ROOT:-$top}"
 [[ -f "$sroot/project.config" ]] || { echo "WATCH-ENDED $sroot/project.config missing (sandbox_dir holds the watch state)"; exit 1; }
@@ -53,13 +70,22 @@ sbd="$(sed -n 's/^sandbox_dir=//p' "$sroot/project.config" | tail -1)"
 st="$sbd/.cursor-rules-$(id -u)"
 mkdir -p "$st" && chmod 700 "$st" || { echo "WATCH-ENDED cannot create watch state dir $st"; exit 1; }
 # Keyed by workspace too, so the same relative plan in another checkout is another watch.
-# The posttool hook computes the same key for this conversation's channel-armed-<cid>.
+# The pretool and posttool hooks compute the same key (an empty PLAN is the empty string).
 key="$(printf '%s %s %s' "$top" "$plan" "$node" | sha256sum | cut -c1-12)"
 log="$st/channel-$key.log" pidf="$st/channel-$key.pid"
 current() { local p=""; [[ -r "$pidf" ]] && read -r p <"$pidf" 2>/dev/null; echo "$p"; }
 if [[ "$mode" == --stop ]]; then
   p="$(current)"; [[ -n "$p" ]] && kill -- "-$p" 2>/dev/null; rm -f "$pidf"; echo "stopped"; exit 0
 fi
+# This conversation: written by cursor-hooks.sh pretool when it saw this command.
+cidf="$st/channel-$key.cid"
+[[ -s "$cidf" ]] || { echo "WATCH-ENDED no conversation for this watch ($cidf is written by the preToolUse hook .cursor/lib/cursor-hooks.sh pretool when cursor-agent runs this command; start cursor-agent with the run-cursor* launchers)"; exit 1; }
+read -r cid <"$cidf" && [[ -n "$cid" ]] || { echo "WATCH-ENDED cannot read the conversation from $cidf"; exit 1; }
+shown="$st/channel-$key.shown-$cid"
+lib="$(dirname "${BASH_SOURCE[0]}")/cursor-channel-shown.sh"
+[[ -f "$lib" ]] || { echo "WATCH-ENDED $lib missing"; exit 1; }
+# shellcheck source=cursor-channel-shown.sh
+source "$lib"
 
 start_candidate() {
   # Started from a subshell so the loop is not this process's child, in its own session.
@@ -68,10 +94,10 @@ start_candidate() {
     owner() { local p=""; [[ -r "$pidf" ]] && read -r p <"$pidf" 2>/dev/null; echo "$p"; }
     for _ in $(seq 100); do [[ -n "$(owner)" ]] && break; sleep 0.05; done
     [[ "$(owner)" == "$me" ]] || exit 0
-    : >"$log"
+    echo "LOOP $me" >"$log"   # a new log; cursor-channel-shown.sh tells loops apart by this line
     n=0
     while :; do
-      "$arm" "$plan" "$node" >>"$log" 2>&1 & a=$!
+      "$arm" ${plan:+"$plan"} "$node" >>"$log" 2>&1 & a=$!
       while kill -0 "$a" 2>/dev/null; do
         o="$(owner)"
         if [[ -n "$o" && "$o" != "$me" ]]; then kill "$a" 2>/dev/null; wait "$a"; exit 0; fi
@@ -115,7 +141,10 @@ exec 3< <(exec tail -n +1 --pid=$$ -F "$log" 2>/dev/null)
 while :; do
   if IFS= read -r -t 30 line <&3; then
     case "$line" in
-      "FILE "*) [[ -f "${line#FILE }" ]] && { echo "$line"; exit 0; } ;;
+      "FILE "*)   # the whole log is checked: a restarted arm reprints what this conversation saw
+        if f="$(channel_next "$log" "$shown")"; then echo "$f"; exit 0
+        else rc=$?; [[ $rc -eq 1 ]] || { echo "WATCH-ENDED cannot track shown messages in $shown (status $rc)"; exit 1; }
+        fi ;;
       "WATCH-ENDED loop="*)   # only the current loop's end counts (a superseded loop's does not)
         e="${line#WATCH-ENDED loop=}"
         [[ "${e%% *}" == "$(current)" ]] && { [[ -n "${last_aw:-}" ]] && echo "$last_aw"; echo "$line"; exit 1; } ;;

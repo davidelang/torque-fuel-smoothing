@@ -28,7 +28,7 @@
 # and prints chmod ug+w when the directory is not writable.
 #
 # Pins with default = false are omitted from the default NAME set.
-LIBPIN_VERSION=2026.10.24
+LIBPIN_VERSION=2026.11.30
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

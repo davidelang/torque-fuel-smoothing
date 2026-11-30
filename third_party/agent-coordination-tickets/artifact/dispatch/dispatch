@@ -28,6 +28,9 @@ Job:
   -f, --from-step STEP     executor: step to start from (default: the beginning)
   -R, --range A..B         reviewer/tester: commit range to review
   -1, --once               handle the oldest inbox message, then exit
+  -k, --redo-claimed       watch mode: first redo the messages left in inbox/claimed/ by a
+                           run that ended before replying (terminal closed, killed), oldest
+                           first, once channel-arm says READY (no other watch on the node)
   -N, --node NAME          channel node this process serves (needed to watch)
   -C, --worktree DIR       git worktree the agent works in (default: toplevel of $PWD)
 
@@ -76,12 +79,12 @@ U
 }
 
 # ---------------------------------------------------------------- options
-ROLE=""; DIAG=""; PLAN=""; FROM_STEP=""; RANGE_ARG=""; ONCE=0
+ROLE=""; DIAG=""; PLAN=""; FROM_STEP=""; RANGE_ARG=""; ONCE=0; REDO_CLAIMED=0
 DRY=0; VERBOSE=0; WORKTREE=""; REVIEW_LAUNCH=""; LOG_DIR=""
 DONE_TAG=""; RETRY_EFFORT=""; FAILURE_LOG_DIR=""; REVIEW_TIMEOUT=3600; AGENT_BIN=""
 REVIEW_VERB=REVIEW
-parsed=$(getopt -n "$PROG" -o d:r:l:p:f:R:1N:C:b:m:e:t:T:u:w:c:L:nvh \
-  -l diag:,role:,launch:,plan:,from-step:,range:,once,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
+parsed=$(getopt -n "$PROG" -o d:r:l:p:f:R:1kN:C:b:m:e:t:T:u:w:c:L:nvh \
+  -l diag:,role:,launch:,plan:,from-step:,range:,once,redo-claimed,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
   -l agent-bin:,done-tag:,retry-effort:,failure-log-dir:,review-timeout: \
   -- "$@") || { echo "usage: dispatch -d DIAG -r ROLE [-l HOOK] [options]  (-h for help)" >&2; exit 2; }
 eval set -- "$parsed"
@@ -94,6 +97,7 @@ while true; do
     -f|--from-step) FROM_STEP="$2"; shift 2 ;;
     -R|--range) RANGE_ARG="$2"; shift 2 ;;
     -1|--once) ONCE=1; shift ;;
+    -k|--redo-claimed) REDO_CLAIMED=1; shift ;;
     -N|--node) CFG_CLI[node]="$2"; shift 2 ;;
     -C|--worktree) WORKTREE="$2"; shift 2 ;;
     -b|--backend) CFG_CLI[backend]="$2"; shift 2 ;;
@@ -129,6 +133,8 @@ case "$ROLE" in
 esac
 if [[ -n "$PLAN" ]]; then [[ -f "$PLAN" ]] || die "plan not found: $PLAN"; PLAN=$(readlink -f -- "$PLAN"); fi
 [[ -n "$PLAN" && $ONCE == 1 ]] && die "-p/--plan and -1/--once do not go together"
+# Only the watch proves (channel-arm READY) that no other dispatcher is still serving the node.
+[[ $REDO_CLAIMED == 1 && ( -n "$PLAN" || $ONCE == 1 ) ]] && die "-k/--redo-claimed is for watch mode (not with -p/--plan or -1/--once)"
 [[ -n "$RANGE_ARG" && "$ROLE" == executor ]] && die "-R/--range is for reviewer/tester"
 [[ -n "$PLAN" && "$ROLE" != executor && -z "$RANGE_ARG" ]] && die "$ROLE with -p/--plan needs -R/--range A..B"
 
@@ -242,12 +248,17 @@ run_agent() {
   fi
   A_RC=${PIPESTATUS[0]}
   set -e
-  backend_text "$dir/agent.out" >"$A_TEXT" 2>/dev/null || cp "$dir/agent.out" "$A_TEXT"
+  # An agent whose output is not what the backend parses (plain text, not its JSON) is used as it is; the
+  # parser's complaint is kept in text.err and said, not dropped.
+  if ! backend_text "$dir/agent.out" >"$A_TEXT" 2>"$dir/text.err"; then
+    cp "$dir/agent.out" "$A_TEXT"
+    if [[ -s "$dir/text.err" ]]; then say "WARNING $role${review:+ ($review)}: agent output is not in the $backend format ($(head -n 1 "$dir/text.err")); its raw output is the result (see $dir/text.err)"; fi
+  fi
   # A backend without a cost field (cursor, antigravity) leaves A_COST empty; the reason is in cost.err.
   if ! A_COST=$(backend_cost "$dir/agent.out" 2>"$dir/cost.err"); then A_COST=""; fi
   say "END $role${review:+ ($review)} rc=$A_RC cost=${A_COST:-?}"
   if [[ ( $A_RC -eq 126 || $A_RC -eq 127 ) && ! -s "$dir/agent.out" ]]; then
-    A_LAUNCH=$(tail -n 5 "$dir/agent.err" 2>/dev/null | tr -s '\n' ' ' | sed 's/ *$//')
+    A_LAUNCH=$(tail -n 5 "$dir/agent.err" | tr -s '\n' ' ' | sed 's/ *$//')
     A_LAUNCH="agent did not start (launch exit $A_RC): ${A_LAUNCH:-no error text} (see $dir/agent.err)"
     say "LAUNCH FAILED $role${review:+ ($review)}: $A_LAUNCH"
   fi
@@ -329,7 +340,7 @@ MAX_REVIEW_CYCLES=3
 
 # problem_count FILE: N from the last 'PROBLEMS: N' line ('' if none)
 problem_count() {
-  sed -n 's/^[[:space:]*_#]*PROBLEMS:[[:space:]*_]*\([0-9][0-9]*\).*/\1/p' "$1" 2>/dev/null | tail -1
+  sed -n 's/^[[:space:]*_#]*PROBLEMS:[[:space:]*_]*\([0-9][0-9]*\).*/\1/p' "$1" | tail -1
 }
 
 # review_node NAME: the node the diag lets this node send REVIEW to ('' = in-process)
@@ -386,7 +397,7 @@ channel_review_wait() {
         vf="${MF[VERDICT-FILE]:-${MF[VERDICT]:-}}"
         if [[ -n "$vf" && -r "$vf" ]]; then cp -- "$vf" "$V_FILE"; else cp -- "$f" "$V_FILE"; fi
         [[ "$V_STATUS" == ERROR && -z "$V_REASON" ]] && V_REASON="reviewer replied $M_VERB with STATUS '${MF[STATUS]:-}'"
-        rm -f -- "$f"
+        rm -- "$f" || err "ERROR could not remove the reply $f after reading it (the reason is above)"
         say "REPLY $M_VERB from $M_FROM ref=$ref status=$V_STATUS"
         return 0
       fi
@@ -438,14 +449,19 @@ blocking_reviews() {
 }
 
 # run_executor_job PLAN FROM_STEP JOBDIR -> J_KIND complete|failure|blocked|stopped, J_REASON
+# run_executor_job PLAN STEP JOB [BASE REDO-OF]: with BASE (the HEAD recorded by an interrupted
+# job for the same message, REDO-OF its job dir) the first session finishes that job and every
+# review covers BASE..HEAD, so commits the interrupted run made are reviewed too.
 run_executor_job() {
-  local plan="$1" step="${2:-the beginning}" job="$3" before round=0 cycle=0 retried=0
+  local plan="$1" step="${2:-the beginning}" job="$3" base="${4:-}" redo_of="${5:-}" before round=0 cycle=0 retried=0
   local from=""
   case "${2:-}" in ""|none|"the beginning"|beginning) ;; *) from=" from step $2" ;; esac
   local dir start add kind="original" verdict_file="" prev="" n hist fdir
   JOB_DIR="$job"; STOP_FILE=""
   before=$(git_head)
+  if [[ -n "$base" ]]; then before="$base"; kind=redo; fi
   printf 'plan=%s\nfrom_step=%s\nrecorded_head=%s\n' "$plan" "$step" "$before" >"$job/job.txt"
+  [[ -n "$redo_of" ]] && printf 'redo_of=%s\n' "$redo_of" >>"$job/job.txt"
   hist="$job/review-history.md"
   while true; do
     round=$((round + 1))
@@ -454,6 +470,7 @@ run_executor_job() {
     # The prompt is only the job; the role card (--rules) holds the contract.
     case "$kind" in
       original) say_prompt "$dir/prompt.txt" "Implement $plan$from." ;;
+      redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of), and a build or test it started may still be running." ;;
       fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (review $cycle of $MAX_REVIEW_CYCLES of $before..HEAD against $plan)." ;;
       retry) EFFORT_OVERRIDE="$RETRY_EFFORT"
         say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing; its last reply is $verdict_file." ;;
@@ -524,25 +541,141 @@ send_reply() {
   "$CHAN" --send "$DIAG" "$NODE" "$dest" "$verb" "$body"
 }
 
+# err TEXT: a loud line on stderr (an ERROR is never only in the log on stdout)
+err() { say "$@" >&2; }
+
+# stop_checkall: on every exit of the dispatcher, stop the check-all runs it started in the background
+# (answer_ping) and wait for them, so no channel-ping --run outlives it. A run still going is sent TERM,
+# said, and waited for: its status must be 143 (our TERM; the job passes it on) or 0 (it finished just
+# before the TERM landed); anything else is an ERROR. A run that had already ended is only reaped, its own
+# line already said how it went. A stop that fails returns 1. (SIGKILL cannot be caught.)
+CHECKALL_PIDS=()
+stop_checkall() {
+  local pid running rc bad=0 killed
+  running=$(jobs -pr)
+  for pid in "${CHECKALL_PIDS[@]}"; do
+    killed=0
+    if printf '%s\n' "$running" | grep -qxF -- "$pid"; then
+      say "CHECKALL run (pid $pid) still running: stopping it, the dispatcher is exiting"
+      if kill "$pid"; then killed=1; else err "ERROR could not stop the check-all run (pid $pid)"; bad=1; fi
+    fi
+    rc=0; wait "$pid" || rc=$?
+    if [[ $killed == 1 && $rc != 0 && $rc != 143 ]]; then
+      err "ERROR the check-all run (pid $pid) ended with status $rc when stopped, not 0 or 143 (TERM)"; bad=1
+    fi
+  done
+  CHECKALL_PIDS=()
+  [[ $bad == 0 ]]
+}
+# exit_cleanup: the EXIT trap. Keeps the exit status, except that a stop that failed makes it 1.
+exit_cleanup() {
+  local rc=$?
+  if [[ -n "${WATCH_PID:-}" ]]; then stop_watch || rc=1; fi
+  stop_checkall || rc=1
+  exit "$rc"
+}
+trap exit_cleanup EXIT
+
+# arrow_back FROM: 0 when this node has an arrow to FROM (a PONG can be sent), 1 when it has none
+# (a one-way arrow), 2 when the plan cannot be read. Asks the channel (channel-setup -n, whose
+# lines "SRC -> DEST MODE" list every directed edge), the same answer the header's duties give.
+arrow_back() {
+  local edges
+  edges=$("$CHAN" --setup -n "$DIAG" "$NODE") || return 2
+  printf '%s\n' "$edges" | awk -v s="$NODE" -v d="$1" '$1 == s && $2 == "->" && $3 == d { f = 1 } END { exit !f }' || return 1
+}
+
+# answer_ping FILE [redo]: answer a PING the way the channel header tells an agent to. PONG to the
+# PING's sender (FROM) with the ACTION and NONCE lines (none when this node has no arrow back to
+# FROM: a one-way arrow, one log line, not an error), then for a check-all PING (SCOPE: all and
+# RUN: ID) channel-ping --run ID for this node, then remove the PING. The PING is claimed first
+# (moved to inbox/claimed/, like a job), so a PONG that cannot be sent leaves it there with an
+# ERROR on stderr, not lost and not blocking the next message. The check-all run can wait for
+# its neighbours' PONGs (channel-ping --timeout), so it runs in the background: the dispatcher
+# keeps serving, and its outcome is printed, with an ERROR on stderr when it fails.
+answer_ping() {
+  local file="$1" redo="${2:-}" claimed base="" run rc back
+  base=$(basename -- "$file")
+  if [[ -n "$redo" ]]; then
+    claimed="$file"
+  else
+    claimed="$INBOX/claimed/$base"; mkdir -p "$INBOX/claimed"; mv -- "$file" "$claimed"
+  fi
+  if [[ -z "${MF[NONCE]:-}" ]]; then
+    err "ERROR PING $base from ${M_FROM:-?} has no NONCE line, so no PONG can answer it; left in $claimed"
+    return 1
+  fi
+  back=0; arrow_back "$M_FROM" || back=$?
+  if [[ $back == 0 ]]; then
+    if ! "$CHAN" --send "$DIAG" "$NODE" "$M_FROM" PONG -m "ACTION: PONG" -m "NONCE: ${MF[NONCE]}"; then
+      err "ERROR PONG to ${M_FROM:-?} failed (the channel's message is above); the PING stays in $claimed"
+      return 1
+    fi
+    say "PONG to $M_FROM for $base"
+  elif [[ $back == 1 ]]; then
+    say "PING $base from $M_FROM: $NODE has no arrow back to $M_FROM (one-way), so no PONG is possible; none sent, PING removed"
+  else
+    err "ERROR cannot tell whether $NODE has an arrow back to ${M_FROM:-?} (the channel's message is above); the PING stays in $claimed"
+    return 1
+  fi
+  run="${MF[RUN]:-}"
+  if [[ "${MF[SCOPE]:-}" == all && -n "$run" ]]; then
+    say "CHECKALL run $run: channel-ping --run $run $NODE (in the background)"
+    (
+      # A TERM (the dispatcher exiting, see stop_checkall) stops the channel-ping too, not only this subshell.
+      cp=""; stopped=0
+      trap 'stopped=1; if [[ -n "$cp" ]]; then kill "$cp"; fi' TERM
+      "$CHAN" --ping --run "$run" "$DIAG" "$NODE" & cp=$!
+      if [[ $stopped == 1 ]]; then kill "$cp"; fi
+      rc=0; wait "$cp" || rc=$?
+      if [[ $stopped == 1 ]]; then wait "$cp" || rc=$?; fi
+      if [[ $stopped == 1 ]]; then say "CHECKALL run $run: stopped, the dispatcher is exiting (channel-ping exit $rc)"
+      elif [[ $rc == 0 ]]; then say "CHECKALL run $run: done"
+      else err "ERROR CHECKALL run $run: channel-ping --run exited $rc (its output is above)"; fi
+      exit "$rc"
+    ) &
+    CHECKALL_PIDS+=("$!")
+  elif [[ "${MF[SCOPE]:-}" == all ]]; then
+    err "ERROR PING $base from ${M_FROM:-?} has SCOPE: all but no RUN line; answered, not passed on"
+  fi
+  rm -- "$claimed"
+}
+
+# drop_message FILE WHAT: remove a message file this node was handed and does not act on. A file that is
+# already gone is one log line (a sender's retract can win the race: legitimate); any other failure to remove
+# it is an ERROR with rc 1 (rm's own message is shown), never hidden.
+drop_message() {
+  local f="$1" what="$2" out
+  if out=$(rm -- "$f" 2>&1); then return 0; fi
+  if [[ ! -e "$f" ]]; then
+    say "$what $(basename -- "$f") was already gone (retracted or taken first); nothing to remove"
+    return 0
+  fi
+  if [[ -n "$out" ]]; then printf '%s\n' "$out" >&2; fi
+  err "ERROR could not remove $what $f (the reason is above)"
+  return 1
+}
+
+# handle_message FILE [redo]: with redo, FILE is already in inbox/claimed/ (left by a run that
+# ended before replying) and is handled again as if it had just arrived.
 handle_message() {
-  local file="$1" base action job claimed kind verb want=""
+  local file="$1" redo="${2:-}" base action job claimed kind verb want="" prev="" base_head=""
   [[ -f "$file" ]] || { vlog "gone before it was handled: $file"; return 0; }
   parse_message "$file"
   base=$(basename -- "$file")
   action="${MF[ACTION]:-$M_VERB}"
   say "MESSAGE $base from=${M_FROM:-?} verb=${M_VERB:-?} action=$action"
   if [[ "$M_VERB" == PING || ( -n "${MF[NONCE]:-}" && -z "${MF[ACTION]:-}" && "$M_VERB" != PONG ) ]]; then
-    [[ $DRY == 1 ]] && { say "DRY-RUN would answer PONG"; return 0; }
-    "$CHAN" --send "$DIAG" "$NODE" "$M_FROM" PONG -m "NONCE: ${MF[NONCE]:-}" || say "WARNING PONG failed"
-    rm -f -- "$file"; return 0
+    [[ $DRY == 1 ]] && { say "DRY-RUN would answer PONG (and join a check-all run)"; return 0; }
+    answer_ping "$file" "$redo"; return
   fi
-  [[ "$M_VERB" == PONG ]] && { rm -f -- "$file"; return 0; }
+  [[ "$M_VERB" == PONG ]] && { drop_message "$file" "stray PONG"; return; }
   if [[ "$ROLE" == executor && -n "${MF[REF]:-}" && -z "${MF[ACTION]:-}" ]]; then
     say "stale review reply $M_VERB ref=${MF[REF]} (no review is waiting for it); removed"
-    [[ $DRY == 1 ]] || rm -f -- "$file"
+    [[ $DRY == 1 ]] || { drop_message "$file" "stale review reply"; return; }
     return 0
   fi
-  if [[ $DRY == 1 ]]; then
+  if [[ $DRY == 1 || -n "$redo" ]]; then
     claimed="$file"
   else
     claimed="$INBOX/claimed/$base"; mkdir -p "$INBOX/claimed"; mv -- "$file" "$claimed"
@@ -550,22 +683,33 @@ handle_message() {
   job="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-${action}"
   # two messages in one second must not share a job directory
   if [[ -e "$job" ]]; then local i=2; while [[ -e "$job-$i" ]]; do i=$((i + 1)); done; job="$job-$i"; fi
+  if [[ -n "$redo" ]]; then prev=$(earlier_job "$claimed"); fi
   mkdir -p "$job"; cp -- "$claimed" "$job/message.txt"
+  [[ -n "$redo" ]] && say "REDO claimed $base (earlier job: ${prev:-none found})"
   declare -gA F=([PLAN]="${MF[PLAN]:-none}" [RESPONDING-TO]="$claimed" [RANGE]="${MF[RANGE]:-none}"
                  [REF]="${MF[REF]:-none}" [ROUND]="${MF[ROUND]:-none}")
   if [[ "$ROLE" == executor ]]; then
     case "$action" in
       IMPLEMENT|RESUME)
+        if [[ -n "$redo" ]]; then
+          if [[ -n "$prev" && -f "$prev/job.txt" ]]; then base_head=$(sed -n 's/^recorded_head=//p' "$prev/job.txt" | head -1); fi
+        fi
         if [[ -z "${MF[PLAN]:-}" || ! -f "${MF[PLAN]}" ]]; then
           kind=blocked; J_REASON="plan not found: ${MF[PLAN]:-none}"
+        elif [[ -n "$redo" && -z "$base_head" ]]; then
+          kind=blocked; J_REASON="redo of claimed $base: no earlier job with this message and a recorded HEAD in $LOG_DIR, so what the cut-off run committed is unknown; not redone"
+        elif [[ -n "$redo" ]] && ! git -C "$WORKTREE" merge-base --is-ancestor "$base_head" HEAD; then
+          kind=blocked; J_REASON="redo of claimed $base: the HEAD recorded by $prev ($base_head) is not an ancestor of HEAD; not redone"
         else
-          run_executor_job "${MF[PLAN]}" "${MF[FROM-STEP]:-}" "$job"; kind="$J_KIND"
+          run_executor_job "${MF[PLAN]}" "${MF[FROM-STEP]:-}" "$job" "$base_head" "$prev"; kind="$J_KIND"
         fi ;;
       PROVIDE-EVIDENCE)
         local dir="$job/r1-evidence"; mkdir -p "$dir"
         say_prompt "$dir/prompt.txt" "Rerun this check for ${MF[PLAN]:-the plan} and report the result, changing nothing: ${MF[CHECK]:-none}"
         local h0; h0=$(git_head)
         run_agent executor "" "$dir" "$dir/prompt.txt"
+        # last_status exits 1 when there is no STATUS line or no output file. Both are handled right below: a
+        # launch failure is reported through A_LAUNCH, anything else as "no STATUS line", so it is not an error here.
         local st; st=$(last_status "$A_TEXT" || true)
         if [[ -n "$A_LAUNCH" ]]; then kind=blocked; J_REASON="$A_LAUNCH"
         elif [[ "${st%%$'\t'*}" == SUCCESS && "$(git_head)" == "$h0" ]]; then kind=complete; J_REASON="evidence in $A_TEXT"
@@ -591,7 +735,7 @@ handle_message() {
   say "RESULT $kind ${F[REASON]}"
   if [[ -n "$verb" && -n "$M_FROM" ]]; then
     if send_reply "$verb" "$M_FROM" "$job/reply.txt"; then
-      [[ $DRY == 1 ]] || rm -f -- "$claimed"
+      [[ $DRY == 1 ]] || rm -- "$claimed" || err "ERROR could not remove $claimed after the reply was sent (the reason is above)"
     else
       say "ERROR reply not sent; message left in $claimed"
     fi
@@ -600,13 +744,35 @@ handle_message() {
   fi
   if [[ -n "${STOP_FILE:-}" && -f "$STOP_FILE" && $DRY == 0 ]]; then
     say "the STOP that ended this job is answered by its STOPPED reply; removed $(basename -- "$STOP_FILE")"
-    rm -f -- "$STOP_FILE"; STOP_FILE=""
+    rm -- "$STOP_FILE" || err "ERROR could not remove the STOP $STOP_FILE (the reason is above)"
+    STOP_FILE=""
   fi
   [[ "$kind" == complete || "$kind" == pass ]]
 }
 
 oldest_message() {
-  find "$INBOX" -maxdepth 1 -type f -printf '%T@ %p\n' 2>/dev/null | sort -n | head -1 | cut -d' ' -f2-
+  local listing
+  listing=$(find "$INBOX" -maxdepth 1 -type f -printf '%T@ %p\n') || { err "ERROR cannot list $INBOX (the reason is above)"; return 1; }
+  printf '%s\n' "$listing" | sort -n | head -1 | cut -d' ' -f2-
+}
+
+# claimed_messages: the files in inbox/claimed/, oldest first (a claim keeps the file's mtime)
+claimed_messages() {
+  [[ -d "$INBOX/claimed" ]] || return 0
+  find "$INBOX/claimed" -maxdepth 1 -type f -printf '%T@ %p\n' | sort -n | cut -d' ' -f2-
+}
+
+# earlier_job FILE: the newest job dir in LOG_DIR whose message.txt is FILE's content
+earlier_job() {
+  local d
+  while IFS= read -r d; do
+    if cmp -s -- "$1" "$d/message.txt"; then printf '%s\n' "$d"; return 0; fi
+  done < <(find "$LOG_DIR" -mindepth 2 -maxdepth 2 -name message.txt -printf '%T@ %h\n' | sort -rn | cut -d' ' -f2-)
+}
+
+redo_claimed() {
+  local f
+  while IFS= read -r f; do handle_message "$f" redo || say "message not completed (status $?; the reason is above): $(basename -- "$f")"; done < <(claimed_messages)
 }
 
 # ------------------------------------------------------------------- main
@@ -626,7 +792,11 @@ fi
 
 [[ -d "$INBOX" ]] || die "inbox $INBOX does not exist; run: channel-setup $DIAG $NODE"
 if compgen -G "$INBOX/claimed/*" >/dev/null; then
-  say "WARNING $INBOX/claimed/ holds messages from an earlier run; they are not redone automatically:"
+  if [[ $REDO_CLAIMED == 1 ]]; then
+    say "REDO-CLAIMED $INBOX/claimed/ holds messages from an earlier run; they are redone first, once the watch is READY:"
+  else
+    say "WARNING $INBOX/claimed/ holds messages from an earlier run; they are not redone (pass -k/--redo-claimed to redo them):"
+  fi
   ls -1 "$INBOX/claimed/"
 fi
 
@@ -640,20 +810,29 @@ fi
 
 if [[ $DRY == 1 ]]; then
   say "DRY-RUN would watch: $CHAN --arm $DIAG $NODE"
-  f=$(oldest_message); [[ -n "$f" ]] && { say "DRY-RUN oldest message:"; handle_message "$f" || true; }
+  if [[ $REDO_CLAIMED == 1 ]]; then claimed_messages | while IFS= read -r f; do say "DRY-RUN would redo claimed $(basename -- "$f")"; done; fi
+  f=$(oldest_message); [[ -n "$f" ]] && { say "DRY-RUN oldest message:"; handle_message "$f" || say "message not completed (status $?; the reason is above): $(basename -- "$f")"; }
   exit 0
 fi
 
 say "WATCH $CHAN --arm $DIAG $NODE"
 coproc ARM { exec "$CHAN" --arm "$DIAG" "$NODE"; }
 WATCH_PID=$ARM_PID
-stop_watch() { if kill -0 "$WATCH_PID" 2>/dev/null; then kill "$WATCH_PID"; fi; }
-trap stop_watch EXIT
+# stop_watch: end the channel-arm coprocess. One that is already gone (it exited, and was waited for
+# at the end of the loop) is expected and left alone; one still running is sent TERM and waited for.
+# Its status must say it was ended by that TERM (143) or ended cleanly (0); anything else is an ERROR.
+stop_watch() {
+  local rc=0
+  if ! jobs -pr | grep -qxF -- "$WATCH_PID"; then return 0; fi
+  if ! kill "$WATCH_PID"; then err "ERROR could not stop channel-arm (pid $WATCH_PID)"; return 1; fi
+  wait "$WATCH_PID" || rc=$?
+  if [[ $rc != 0 && $rc != 143 ]]; then err "ERROR channel-arm (pid $WATCH_PID) ended with status $rc when stopped, not 0 or 143 (TERM)"; return 1; fi
+}
 while IFS= read -r line <&"${ARM[0]}"; do
   case "$line" in
-    READY) say "READY" ;;
+    READY) say "READY"; if [[ $REDO_CLAIMED == 1 ]]; then redo_claimed; fi ;;
     ALREADY-WATCHING*) say "$line"; die "another watch holds node $NODE; not starting a second one" ;;
-    FILE\ *) handle_message "${line#FILE }" || true ;;
+    FILE\ *) handle_message "${line#FILE }" || say "message not completed (status $?; the reason is above): $(basename -- "${line#FILE }")" ;;
     *) vlog "arm: $line" ;;
   esac
 done

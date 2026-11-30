@@ -45,13 +45,17 @@ This is the law for every agent and tool. Your role card comes from the launcher
 - A test script uses `tools/scratch-dir NAME` and removes that directory in an EXIT trap, including when the test fails. Set `GIT_CEILING_DIRECTORIES` to that directory's parent before `git init` inside it.
 - Code under test that needs a temporary directory gets `TMPDIR` set to a directory the test removes. JVM tests also get `-Djava.io.tmpdir` set to that directory (`java.io.tmpdir` does not follow `TMPDIR`). Do not call `mktemp`, `tempfile`, or `createTempDirectory` against the default directory.
 
+## Processes
+- A build, test, or other job already running for this checkout that this session did not start (parent PID 1 or not under your shell: left by a closed terminal or an earlier session) cannot be watched: its output and exit status are lost. Do not wait on, poll, or attach to it. An idle Gradle daemon is not a job.
+- Report its PID, command, run time, and why it looks orphaned (`ps -o pid,ppid,etime,args`), and ask David whether to kill it and restart. Kill nothing you did not start without his yes. With no David at the prompt (executor child, headless): end `STATUS: BLOCKED orphaned process <PID> <command>`.
+
 ## Facts
 - `project-facts.md` is a trigger index: before touching or doing X, read Y. Follow its triggers.
 - After a compaction, re-read `project-facts.md` before relying on it.
 - Files David names in chat (screenshots etc.) are in the sandbox (`project.config` `sandbox_dir`, `@@SANDBOX_PATH@@/`; same dir from any worktree): read `<sandbox>/<name>` directly. No ls/find. If it is not there, say so and ask; don't search.
 
 ## Channel
-- To join a channel, run the `/channel <node>` skill: it runs `third_party/agent-coordination-tickets/artifact/channel-arm <node> --whatineedtoknow`, and you follow that output; it has every step for your agent tool. `/channel <diag path> <node>` still passes the plan.
+- To join a channel, run the `/channel <node>` skill: it runs `third_party/agent-coordination-tickets/artifact/channel-arm <node> --whatineedtoknow`, and you follow that output (every step, the same for every agent tool); the skill names your tool's watch and blocking calls. `/channel <diag path> <node>` still passes the plan.
 - Use them only when David explicitly directs you to and names the node (and optionally the plan). Never look for inbox or channel files on your own.
 
 ## Ending a turn

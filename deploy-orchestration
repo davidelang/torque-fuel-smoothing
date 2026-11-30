@@ -27,6 +27,10 @@ Rules:
   skipped (only that file, reported) when the worktree has its own modification: it differs
   from the root AND is dirty or has a commit on the worktree branch touching it since the
   merge-base with the root branch.
+- Managed blocks: in .gitignore and .gitattributes, any section delimited by
+  `# --- orchestration-managed ---` .. `# --- end orchestration-managed ---` in canon is
+  synced into every host root and worktree (replacing an existing block or appending one),
+  leaving project-specific lines outside the block untouched.
 - Build type: the project root's committed project-facts.md has exactly one line
   `- **Build type:** <type>` in its `## Build and commit` section (strict; a duplicated,
   misplaced or unknown value fails that project). Types: a folder under canon's build-examples/
@@ -491,6 +495,67 @@ def master_acts(wt, dirty):
         return None, Skip(block)
     return acts, None
 
+MANAGED_START = "# --- orchestration-managed ---"
+MANAGED_END = "# --- end orchestration-managed ---"
+MANAGED_FILES = (".gitignore", ".gitattributes")
+
+def extract_managed_block(text):
+    lines = text.splitlines(keepends=True)
+    s = e = None
+    for i, line in enumerate(lines):
+        if line.strip() == MANAGED_START and s is None:
+            s = i
+        elif line.strip() == MANAGED_END and s is not None:
+            e = i
+            break
+    if s is None or e is None:
+        return None
+    block = "".join(lines[s:e + 1])
+    if not block.endswith("\n"):
+        block += "\n"
+    return block
+
+def apply_managed_block(text, block):
+    lines = text.splitlines(keepends=True)
+    s = e = None
+    for i, line in enumerate(lines):
+        if line.strip() == MANAGED_START and s is None:
+            s = i
+        elif line.strip() == MANAGED_END and s is not None:
+            e = i
+            break
+    if s is not None and e is not None:
+        return "".join(lines[:s]) + block + "".join(lines[e + 1:])
+    if not text:
+        return block
+    sep = "" if text.endswith("\n\n") else ("\n" if text.endswith("\n") else "\n\n")
+    return text + sep + block
+
+def managed_block_acts(src, src_tree, wt, dirty, planned_paths):
+    """Sync the orchestration-managed block in .gitignore and .gitattributes from src into wt."""
+    acts, block_err = [], []
+    wt_tree = tree(wt)
+    for p in MANAGED_FILES:
+        if p in planned_paths or p not in src_tree or p not in wt_tree:
+            continue
+        src_txt = git(src, "cat-file", "blob", src_tree[p][1], binary=True).decode("utf-8", errors="replace")
+        blk = extract_managed_block(src_txt)
+        if blk is None:
+            continue
+        wt_mode, wt_blob = wt_tree[p]
+        wt_raw = git(wt, "cat-file", "blob", wt_blob, binary=True)
+        wt_txt = wt_raw.decode("utf-8", errors="replace")
+        new_bytes = apply_managed_block(wt_txt, blk).encode("utf-8")
+        if new_bytes == wt_raw:
+            continue
+        if p in dirty:
+            block_err.append(("dirty", p))
+            continue
+        acts.append(("update", p, wt_mode, new_bytes))
+    if block_err:
+        return None, Skip(block_err)
+    return acts, None
+
 def sync(src, wt, sel, src_tree, retired, rep, host_label, wt_label, apply, msg, host_path):
     label = "%s %s" % (host_label, wt_label)
     if not writable(wt):
@@ -502,6 +567,12 @@ def sync(src, wt, sel, src_tree, retired, rep, host_label, wt_label, apply, msg,
             why = why2
         elif extra:
             acts = list(acts or []) + extra
+        planned = set(p for _, p, _, _ in (acts or []))
+        mb, why3 = managed_block_acts(src, src_tree, wt, dirty, planned)
+        if not why and why3:
+            why = why3
+        elif mb:
+            acts = list(acts or []) + mb
         rep.row(host_label, wt_label, "REPORT-ONLY", "no write access; " + (str(why) if why else "%d change(s) pending" % len(acts or [])))
         return False
     acts, why = plan_target(src, src_tree, sel, retired, wt, rep, label, PURGE)
@@ -515,6 +586,12 @@ def sync(src, wt, sel, src_tree, retired, rep, host_label, wt_label, apply, msg,
         rep.skip(host_label, wt_label, wt, host_path, why)
         return False
     acts = list(acts) + extra
+    planned = set(p for _, p, _, _ in acts)
+    mb, why = managed_block_acts(src, src_tree, wt, dirty, planned)
+    if why:
+        rep.skip(host_label, wt_label, wt, host_path, why)
+        return False
+    acts = acts + mb
     if not acts:
         rep.row(host_label, wt_label, "up-to-date")
         return False
@@ -882,6 +959,12 @@ def main():
                         w2 = w3
                     else:
                         acts = list(acts or []) + extra
+                        planned = set(p for _, p, _, _ in acts)
+                        mb, w4 = managed_block_acts(first_src, u_tree, wt, dirty, planned)
+                        if w4:
+                            w2 = w4
+                        else:
+                            acts = acts + mb
                 if w2:
                     rep.skip(hl, wl, wt, host, w2)
                 else:

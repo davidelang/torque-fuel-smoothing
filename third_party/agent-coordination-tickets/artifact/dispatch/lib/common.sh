@@ -125,7 +125,15 @@ last_status() {
 say_prompt() { printf 'Read the rules. %s\n' "$2" >"$1"; }
 
 # ------------------------------------------------------------------- git
-git_head()  { git -C "$WORKTREE" rev-parse -q --verify HEAD 2>/dev/null || printf 'none\n'; }
-git_dirty() { git -C "$WORKTREE" status --porcelain 2>/dev/null | sha256sum | cut -c1-16; }
+# git_head: the HEAD commit, or 'none' for a repository with no commit yet. With -q, rev-parse exits 1 and
+# prints nothing for that; any other failure (not a repository, a broken one) is an error, its message shown.
+git_head() {
+  local h rc=0
+  h=$(git -C "$WORKTREE" rev-parse -q --verify HEAD) || rc=$?
+  if [[ $rc == 0 ]]; then printf '%s\n' "$h"
+  elif [[ $rc == 1 ]]; then printf 'none\n'
+  else return "$rc"; fi
+}
+git_dirty() { git -C "$WORKTREE" status --porcelain | sha256sum | cut -c1-16; }
 # -q: a missing tag prints nothing and exits 1; that is "no commit", not an error.
 tag_commit() { git -C "$WORKTREE" rev-parse -q --verify "refs/tags/$1^{commit}" || return 0; }

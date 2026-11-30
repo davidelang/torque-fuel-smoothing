@@ -21,7 +21,10 @@
 ./run-script-grok-coder -d DIAG -p sandbox/plans/x-plan.md     # one plan, no channel
 ./run-script-grok-reviewer -d DIAG -p PLAN -R A..B             # one review, no channel
 ./run-script-grok-coder -d DIAG -n                             # dry run: settings and agent command lines
+./run-script-grok-coder -y -k                                 # after a closed terminal: redo what the cut-off run left claimed
 ```
+
+**Restarting after a closed terminal (`-k/--redo-claimed`).** A message stays in `<inbox>/claimed/` until its reply is sent, so a wrapper whose terminal was closed (or that was killed) mid-job leaves it there. A plain restart only lists it (`... not redone (pass -k/--redo-claimed to redo them)`) and goes on with new messages. Restarted with `-k`, the dispatcher redoes each claimed message, oldest first, as soon as the watch is READY (no other wrapper serves the node) and before new messages: a reviewer or tester reviews again and replies with the request's `REF`; the coder runs one session told to finish the plan, and its reviews cover everything since the HEAD the cut-off job recorded, so the partial commits are reviewed too. With no record of the cut-off job the coder replies BLOCKED instead of guessing. `-k` is for watch mode only (not with `-p` or `-1`). It is the same for every `run-script-grok-*` and `run-script-antigravity-*`. Details: the pinned `docs/dispatch.md`, Restart.
 
 Options are GNU `getopt` (short and long). The wrapper's own: `-d/--diag`, `-y/--yes`, `-U/--as-me` (stay the current user: no switch to `coder_user`, no sudo; for tests), `-h/--help`. Every dispatcher option passes through (`-t/--max-turns`, `-N/--node`, `--review-timeout`, `-v`, ...); `-h` prints both. The wrapper adds `-N <role node> -l orch/dispatch-launch-hook -c <pin>/artifact/channel -C <worktree>` and, for the coder, `--done-tag builds --retry-effort <roles.config> --failure-log-dir <sandbox>/implementation-failure-logs` (see Where things are set); giving one again overrides it.
 

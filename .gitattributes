@@ -65,3 +65,11 @@ AGENT_CONTEXT.md filter=manage-configs
 .grok/agents/explore.md filter=manage-configs
 .gitignore filter=manage-configs
 sandbox/research/plan-style-guide.md filter=manage-configs
+
+# --- orchestration-managed ---
+# Managed by deploy-orchestration from orchestration-example. Keep project-specific attributes outside this block.
+# Translation sources are LFS. The manuals stay normal text. Generated strings.xml is gitignored.
+docs/i18n/** filter=lfs diff=lfs merge=lfs -text
+docs/i18n/**/user-manual.md !filter !diff !merge text
+app/src/main/i18n/** filter=lfs diff=lfs merge=lfs -text
+# --- end orchestration-managed ---

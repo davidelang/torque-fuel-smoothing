@@ -9,8 +9,9 @@
 #   fetch-deps refresh [name…]   # advance pin along track_branch (git only)
 #   fetch-deps upgrade NAME --ref REF
 #   fetch-deps build [name…]     # run build[] then get-artifacts
-#   fetch-deps check [name…]     # host_repo, git_home leak, depends, moved tags
+#   fetch-deps check [name…]     # host_repo, git_home leak, depends, moved tags, kit drift
 #   fetch-deps outdated [name…]  # compare pins to upstream; record tip in status.local
+#   fetch-deps install-kit NAME  # install the kit pinned by NAME (installs_kit = true) into third_party/
 #
 # Pin file: third_party/<name>/libpin.toml
 # Transport: declared loud fallback (printed), never a silent swallow.
@@ -29,7 +30,12 @@
 # dangling one fails. A chmod error on a path this user owns is never ignored.
 # Pins with default = false are omitted from the default NAME set.
 #
-# git_home= is smudged by consumers (lowercase LHS). --git-home DIR overrides.
+# git_home (the directory holding host clones, GIT_HOME/<name>) comes from, in order:
+#   --git-home DIR; LIBPIN_GIT_HOME; git_home= in project.config at the repo root
+#   (the parent of this third_party/); the git_home= line below (empty upstream;
+#   older consumers smudge it, lowercase LHS). The kit files stay byte-identical
+#   to upstream when project.config supplies it, so install-kit and check can
+#   compare them with the pinned artifacts.
 # A leftover @@…@@ token is always an error. Unset GIT_HOME skips the host
 # shortcut and uses the remote URL.
 # GIT_TERMINAL_PROMPT=0 so an agent never hangs on a credential prompt.
@@ -46,7 +52,15 @@
 #   upgrade NAME --ref REF  try ref, build, collect artifacts, update libpin.toml
 #     (git_sha, git_describe and every changed [[artifact]] sha256; a pin with
 #     reproducible = true is built a second time and must give the same bytes)
+#     and the old git_sha wherever SOURCE.md beside it names it (refresh too)
 #   build   runs build[] from libpin.toml, then get-artifacts (artifacts must match sha256)
+#   install-kit NAME  a pin with installs_kit = true pins libpin itself: its artifacts are
+#     artifact/<file> for the six kit files (fetch-deps get-artifacts VERSION libpin-sandbox
+#     libpin-bwrap libpin-landlock). All six are checked against their sha256 (any mismatch:
+#     nothing is installed), then each is copied to a temp name in third_party/ and renamed
+#     over the installed file (a running fetch-deps keeps its old copy open), printing
+#     old -> new. Runs as its own step after upgrade, in the third_party sandbox mode.
+#     check NAME reports an installed kit file that differs from the pinned artifact.
 #
 # libpin.toml = pin contract only (no checkout mode). Mode is status.local (gitignored).
 #
@@ -60,7 +74,7 @@
 #   --print-host-perm-suggestions ARGS…   (up to 8 args)
 #   --print-owner-host-perm ARGS…         (up to 3 args)
 #   --print-nofilter-git-config REPO      (exactly 1 arg)
-LIBPIN_VERSION=2026.10.24
+LIBPIN_VERSION=2026.11.30
 set -euo pipefail
 if [[ -z "${LIBPIN_INSIDE:-}" ]]; then
   LIBPIN_INVOCATION=$(printf '%q ' "$0" "$@")
@@ -84,9 +98,11 @@ VERBOSE=0
 NAMES=()
 FAILED_NAMES=()
 PRINT_ARGS=()
-# Smudged LHS must be lowercase git_home= so a consumer clean filter can restore the path.
-# Do not hard-code a machine path. --git-home overrides.
-git_home=@@GIT_HOME@@
+# Last fallback for git_home (see the top comment). Smudged LHS must be lowercase git_home=
+# so a consumer clean filter can restore the path. Do not hard-code a machine path.
+git_home=
+GIT_HOME_OPT=""
+GIT_HOME_OPT_SET=0
 
 USAGE_LINE="usage: fetch-deps [-h] [COMMAND] [options] [NAME...]"
 usage() {
@@ -103,12 +119,14 @@ commands:
   refresh        advance the pin along track_branch, then ro (git pins only)
   upgrade NAME   try --ref REF, build, collect artifacts, update libpin.toml
   build          run build[] from libpin.toml, then collect artifacts
-  check          validate host_repo, git_home leaks, depends and moved tags
+  check          host_repo, git_home leaks, depends, moved tags, kit drift
   outdated       compare pins to upstream; record the tip in status.local
+  install-kit NAME  install the kit files pinned by NAME into third_party/
 
 options:
   -h, --help          show this help message and exit
-  --git-home DIR      override the smudged git_home
+  --git-home DIR      host clone dir (else LIBPIN_GIT_HOME, then git_home= in
+                      the repo root's project.config, then fetch-deps' own line)
   --branch NAME       rw/upgrade branch name (defaults: work / upgrade/<ref>)
   --base REF          rw base (default: the pinned git_sha)
   --ref REF           upgrade source ref
@@ -146,13 +164,13 @@ check_kit_version() {
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
-    ro|rw|status|refresh|upgrade|build|check|outdated)
+    ro|rw|status|refresh|upgrade|build|check|outdated|install-kit)
       if [[ -z "$CMD" ]]; then CMD="$1"; shift; else NAMES+=("$1"); shift; fi ;;
     --no-bwrap) NO_BWRAP=1; shift ;;
     --no-landlock) NO_LANDLOCK=1; shift ;;
     --require-bwrap) REQUIRE_BWRAP=1; shift ;;
     --require-landlock|--require-libpin) REQUIRE_LANDLOCK=1; shift ;;
-    --git-home) git_home="$2"; shift 2 ;;
+    --git-home) GIT_HOME_OPT="$2"; GIT_HOME_OPT_SET=1; shift 2 ;;
     --branch) BRANCH_OVERRIDE="$2"; shift 2 ;;
     --base) BASE_REF="$2"; shift 2 ;;
     --ref) REF_UPGRADE="$2"; shift 2 ;;
@@ -225,10 +243,32 @@ fi
 
 CMD="${CMD:-ro}"
 
-GIT_HOME="${git_home:-}"
+# Sets GIT_HOME and GIT_HOME_FROM (where it came from), in the order of the top comment.
+resolve_git_home() {
+  local pc v
+  if [[ "$GIT_HOME_OPT_SET" -eq 1 ]]; then
+    GIT_HOME="$GIT_HOME_OPT"; GIT_HOME_FROM="--git-home"; return 0
+  fi
+  if [[ -n "${LIBPIN_GIT_HOME:-}" ]]; then
+    GIT_HOME="$LIBPIN_GIT_HOME"; GIT_HOME_FROM="LIBPIN_GIT_HOME"; return 0
+  fi
+  pc="$(cd "$ROOT/.." && pwd)/project.config"
+  if [[ -e "$pc" ]]; then
+    [[ -r "$pc" ]] || die "cannot read $pc (git_home= is looked up there)"
+    v="$(sed -n 's/^git_home=//p' "$pc" | tr -d '\r' | tail -n 1)" || die "cannot read git_home= from $pc"
+    v="${v#\"}"; v="${v%\"}"
+    if [[ -n "$v" ]]; then
+      GIT_HOME="$v"; GIT_HOME_FROM="$pc"; return 0
+    fi
+  fi
+  GIT_HOME="${git_home:-}"
+  if [[ -n "$GIT_HOME" ]]; then GIT_HOME_FROM="the git_home= line in $ROOT/fetch-deps"; else GIT_HOME_FROM="unset"; fi
+}
+GIT_HOME="" GIT_HOME_FROM=""
+resolve_git_home
 
 if [[ -n "$GIT_HOME" && "$GIT_HOME" == *"@@"* ]]; then
-  die "leftover smudge token in git_home ($GIT_HOME)"
+  die "leftover smudge token in git_home ($GIT_HOME, from $GIT_HOME_FROM)"
 fi
 
 if [[ "$REQUIRE_BWRAP" -eq 1 && "$NO_BWRAP" -eq 1 ]]; then
@@ -462,11 +502,22 @@ is_real_sha() {
   [[ -n "$s" && "$s" != "TBD" && "$s" != "null" && "$s" =~ ^[0-9a-fA-F]{4,40}$ ]]
 }
 
+# git with the host clone trusted, for a host owned by another user. Both the work
+# tree and its .git are listed: a clone from the host checks HOST/.git, not HOST
+# ("dubious ownership in repository at 'HOST/.git'"); fetch and git -C HOST get the
+# same pair so no path depends on which one git checks. Only for this one call;
+# global git config is never edited.
+git_trust_host() {
+  local host="$1"
+  shift
+  git -c "safe.directory=$host" -c "safe.directory=$host/.git" "$@"
+}
+
 git_host() {
   local host="$1"
   shift
   [[ "$host" == /* ]] || die "git_host: host path must be absolute: $host"
-  git -c "safe.directory=$host" -C "$host" "$@"
+  git_trust_host "$host" -C "$host" "$@"
 }
 
 
@@ -950,7 +1001,7 @@ report_owner_host_perm() {
       echo "  owner ($rp_owner):" >&2
       host_perm_suggestions "$rp_component" "$rp_kind" "$rp_owner" "$rp_group" "$rp_mode" "$agent" "$groups" "$setfacl_ok" | sed 's/^/  /' >&2
       if [[ "$git_stderr" == *"dubious ownership"* ]]; then
-        echo "  fetch-deps already passes -c safe.directory=$host per call; do not edit global git config" >&2
+        echo "  fetch-deps already passes -c safe.directory=$host and $host/.git per call; do not edit global git config" >&2
       fi
       ;;
     NOSTAT)
@@ -958,7 +1009,7 @@ report_owner_host_perm() {
       ;;
     OK)
       if [[ "$git_stderr" == *"dubious ownership"* ]]; then
-        echo "  path is readable by $agent; git reported dubious ownership; -c safe.directory=$host is already passed" >&2
+        echo "  path is readable by $agent; git reported dubious ownership; -c safe.directory=$host and $host/.git are already passed" >&2
       fi
       ;;
   esac
@@ -1436,12 +1487,24 @@ ensure_remotes() {
   fi
 }
 
+# .gitmodules is refused unless the pin says allow_gitmodules = true. Allowed means
+# only "do not fail": submodules are never fetched or initialized, so the build must
+# not need their contents. LFS pointer files are refused either way.
 check_no_submodules_lfs() {
-  local src="$1" name="$2"
-  [[ -e "$src/.gitmodules" ]] && {
-    echo "fetch-deps: FAIL $name: source has .gitmodules (submodules are refused)" >&2
-    return 1
-  }
+  local src="$1" name="$2" allow
+  if [[ -e "$src/.gitmodules" ]]; then
+    allow="$(pin_get_opt "$ROOT/$name/libpin.toml" allow_gitmodules)" || return 1
+    case "$allow" in
+      true)
+        echo "    .gitmodules present; allowed by allow_gitmodules = true (submodules are not fetched)" ;;
+      ""|false)
+        echo "fetch-deps: FAIL $name: source has .gitmodules (submodules are refused; allow_gitmodules = true in libpin.toml if the build does not need them)" >&2
+        return 1 ;;
+      *)
+        echo "fetch-deps: FAIL $name: allow_gitmodules must be true or false, got '$allow'" >&2
+        return 1 ;;
+    esac
+  fi
   python3 - "$src" "$name" <<'PY'
 import sys
 from pathlib import Path
@@ -1802,6 +1865,8 @@ text = path.read_text(encoding="utf-8")
 parts = re.split(r"(?m)^\[", text, maxsplit=1)
 head = parts[0]
 rest = "[" + parts[1] if len(parts) > 1 else ""
+m = re.search(r'(?m)^git_sha\s*=\s*"([0-9a-fA-F]{40})"\s*$', head)
+old = m.group(1) if m else ""
 
 def repl_or_add(head, key, val):
     pat = re.compile(r"(?m)^" + re.escape(key) + r"\s*=\s*.*$")
@@ -1817,6 +1882,18 @@ if not head.endswith("\n") and rest:
 tmp = str(path) + ".tmp"
 Path(tmp).write_text(head + rest, encoding="utf-8")
 os.replace(tmp, path)
+# SOURCE.md beside the pin names the upstream commit for people; keep it the same as git_sha.
+# Only the old full sha is replaced; a SOURCE.md that does not name it is left alone.
+md = path.parent / "SOURCE.md"
+if old and old != sha and md.is_file():
+    mtext = md.read_text(encoding="utf-8")
+    n = mtext.count(old)
+    if n:
+        mtmp = str(md) + ".tmp"
+        Path(mtmp).write_text(mtext.replace(old, sha), encoding="utf-8")
+        os.chmod(mtmp, os.stat(md).st_mode & 0o7777)
+        os.replace(mtmp, md)
+        print(f"    SOURCE.md: {old} -> {sha} ({n} place(s))")
 PY
 }
 
@@ -1873,7 +1950,7 @@ materialize_from_host() {
       return 0
     fi
     echo "    fetch $full from host into existing src"
-    if ! err="$(git -c "safe.directory=$host" -C "$src" fetch "$host" "$full" 2>&1)"; then
+    if ! err="$(git_trust_host "$host" -C "$src" fetch "$host" "$full" 2>&1)"; then
       if [[ "$err" == *"Permission denied"* || "$err" == *"dubious ownership"* ]]; then
         report_owner_host_perm "$host" "$name" "$err"
         return 3
@@ -1892,7 +1969,7 @@ materialize_from_host() {
     remove_bad_src "$name" "$src" "$host"
   fi
   echo "    clone --no-hardlinks --no-checkout $host → $src"
-  if ! err="$(git -c "safe.directory=$host" clone --no-hardlinks --no-checkout "$host" "$src" 2>&1)"; then
+  if ! err="$(git_trust_host "$host" clone --no-hardlinks --no-checkout "$host" "$src" 2>&1)"; then
     if [[ "$err" == *"Permission denied"* || "$err" == *"dubious ownership"* ]]; then
       report_owner_host_perm "$host" "$name" "$err"
       return 3
@@ -2603,13 +2680,150 @@ check_git_home_leak() {
   return 0
 }
 
+# --- the kit pinned by libpin itself (installs_kit = true) ---
+KIT_FILES=(fetch-deps get-artifacts VERSION libpin-sandbox libpin-bwrap libpin-landlock)
+
+# kit_rows LOCK: "FILE<TAB>SHA256" for each kit file, from the [[artifact]] rows with path artifact/FILE.
+# Fails naming the problem when a file has no row, two rows, or no real sha256.
+kit_rows() {
+  python3 - "$1" "${KIT_FILES[@]}" <<'PY'
+import re, sys, tomllib
+from pathlib import Path
+lock, want = sys.argv[1], sys.argv[2:]
+data = tomllib.loads(Path(lock).read_text(encoding="utf-8"))
+rows = {}
+for a in data.get("artifact", []):
+    p = a.get("path", "")
+    f = p[len("artifact/"):] if p.startswith("artifact/") else ""
+    if f in want:
+        if f in rows:
+            sys.exit(f"fetch-deps: {lock}: two [[artifact]] rows with path artifact/{f}")
+        rows[f] = a.get("sha256", "")
+missing = [f for f in want if f not in rows]
+if missing:
+    sys.exit(f"fetch-deps: {lock}: installs_kit = true but no [[artifact]] row with path artifact/<file> for: {' '.join(missing)}")
+for f in want:
+    if not re.fullmatch(r"[0-9a-f]{64}", rows[f]) or set(rows[f]) == {"0"}:
+        sys.exit(f"fetch-deps: {lock}: artifact/{f} has no recorded sha256 ({rows[f]!r}); run upgrade or build --record first")
+    print(f"{f}\t{rows[f]}")
+PY
+}
+
+kit_pin_ok() {
+  local name="$1" lock v
+  lock="$(pin_path "$name")"
+  [[ -f "$lock" ]] || { echo "    FAIL $name: no $lock" >&2; return 1; }
+  v="$(pin_get_opt "$lock" installs_kit)" || return 1
+  [[ "$v" == "true" ]] || { echo "    FAIL $name: not a kit pin (libpin.toml has no installs_kit = true)" >&2; return 1; }
+}
+
+sha256_of() {
+  local out
+  out="$(sha256sum -- "$1")" || return 1
+  printf '%s\n' "${out%% *}"
+}
+
+# kit_version_of FILE: the LIBPIN_VERSION stamp a kit file carries (VERSION: its content).
+kit_version_of() {
+  local f="$1" line
+  if [[ "$(basename -- "$f")" == VERSION ]]; then
+    tr -d '[:space:]' <"$f"
+    echo
+    return 0
+  fi
+  line="$(grep -m 1 -E '^LIBPIN_VERSION[[:space:]]*=' "$f")" || { echo "fetch-deps: no LIBPIN_VERSION line in $f" >&2; return 1; }
+  line="${line#*=}"; line="${line//[[:space:]\"\']/}"
+  printf '%s\n' "$line"
+}
+
+cmd_install_kit() {
+  local name="$1" rows f want got src dst tmp mode old new v0 v bad=0 n=0
+  local -a staged=()
+  echo "==> $name  install-kit"
+  kit_pin_ok "$name" || return 1
+  if should_reenter; then
+    echo "    [sandbox=third_party]"
+    reenter_self third_party "$name" install-kit
+    return $?
+  fi
+  rows="$(kit_rows "$(pin_path "$name")")" || return 1
+  # 1. every pinned artifact matches its sha256, and all six carry one LIBPIN_VERSION; else install nothing.
+  v0=""
+  while IFS=$'\t' read -r f want; do
+    src="$ROOT/$name/artifact/$f"
+    if [[ ! -f "$src" ]]; then echo "    FAIL $name: missing $src (run fetch-deps build $name)" >&2; bad=1; continue; fi
+    got="$(sha256_of "$src")" || { echo "    FAIL $name: cannot hash $src" >&2; bad=1; continue; }
+    if [[ "$got" != "$want" ]]; then
+      echo "    FAIL $name: $src is $got, libpin.toml pins $want" >&2; bad=1; continue
+    fi
+    v="$(kit_version_of "$src")" || { bad=1; continue; }
+    if [[ -z "$v0" ]]; then v0="$v"; elif [[ "$v" != "$v0" ]]; then
+      echo "    FAIL $name: $src carries LIBPIN_VERSION $v, the other kit files $v0" >&2; bad=1
+    fi
+  done <<<"$rows"
+  if [[ "$bad" -ne 0 ]]; then
+    echo "    FAIL install-kit $name: nothing installed" >&2
+    return 1
+  fi
+  # 2. stage each file under a temp name beside its destination (same directory, so the rename is atomic).
+  unstage() { local t; for t in "${staged[@]}"; do rm -f -- "$t" || echo "    ERROR: cannot remove $t" >&2; done; }
+  while IFS=$'\t' read -r f want; do
+    src="$ROOT/$name/artifact/$f"; dst="$ROOT/$f"; tmp="$ROOT/.$f.install-kit.$$"
+    if [[ -e "$dst" ]]; then
+      mode="$(stat -c '%a' -- "$dst")" || { unstage; echo "    FAIL install-kit $name: cannot stat $dst; nothing installed" >&2; return 1; }
+    elif [[ "$f" == VERSION ]]; then mode=644; else mode=755; fi
+    if ! cp -- "$src" "$tmp" || ! chmod "$mode" -- "$tmp"; then
+      staged+=("$tmp"); unstage
+      echo "    FAIL install-kit $name: cannot stage $tmp; nothing installed" >&2
+      return 1
+    fi
+    staged+=("$tmp")
+  done <<<"$rows"
+  # 3. rename each over the installed file.
+  while IFS=$'\t' read -r f want; do
+    dst="$ROOT/$f"; tmp="$ROOT/.$f.install-kit.$$"
+    old="none"
+    if [[ -e "$dst" ]]; then old="$(sha256_of "$dst")" || { unstage; echo "    FAIL install-kit $name: cannot hash $dst; $n of ${#KIT_FILES[@]} installed" >&2; return 1; }; fi
+    if ! mv -fT -- "$tmp" "$dst"; then
+      unstage
+      echo "    FAIL install-kit $name: cannot rename $tmp to $dst; $n of ${#KIT_FILES[@]} installed (rerun install-kit)" >&2
+      return 1
+    fi
+    n=$((n + 1))
+    if [[ "$old" == "$want" ]]; then echo "    $f unchanged (${want:0:12})"; else echo "    $f: ${old:0:12} -> ${want:0:12}"; fi
+  done <<<"$rows"
+  echo "    installed kit $v0 from $name — review third_party/ and commit"
+  echo "    OK install-kit $name"
+}
+
+# check_kit_drift NAME: each installed kit file must equal the artifact NAME pins.
+check_kit_drift() {
+  local name="$1" rows f want got dst drift=0
+  rows="$(kit_rows "$(pin_path "$name")")" || return 1
+  while IFS=$'\t' read -r f want; do
+    dst="$ROOT/$f"
+    if [[ ! -f "$dst" ]]; then echo "    FAIL kit drift: $dst missing (fetch-deps install-kit $name)" >&2; drift=1; continue; fi
+    got="$(sha256_of "$dst")" || { echo "    FAIL kit drift: cannot hash $dst" >&2; drift=1; continue; }
+    if [[ "$got" != "$want" ]]; then
+      echo "    FAIL kit drift: $dst is ${got:0:12}, $name pins ${want:0:12} (fetch-deps install-kit $name, or move the edit upstream and upgrade)" >&2
+      drift=1
+    fi
+  done <<<"$rows"
+  [[ "$drift" -eq 0 ]] && echo "    kit: the ${#KIT_FILES[@]} installed files match $name's artifacts"
+  return "$drift"
+}
+
 cmd_check() {
   local name="$1" lock track host rc=0 kind pin_sha tag_sha
   echo "==> $name  check"
   lock="$(pin_path "$name")"
   [[ -f "$lock" ]] || { echo "FAIL $name: no libpin.toml" >&2; return 1; }
-  local leak=0
+  local leak=0 drift=0 ik
   check_git_home_leak "$name" || leak=1
+  ik="$(pin_get_opt "$lock" installs_kit)" || return 1
+  if [[ "$ik" == "true" ]]; then
+    check_kit_drift "$name" || drift=1
+  fi
   rc=0
   host="$(local_repo_for "$name")" || rc=$?
   [[ "$rc" -eq 2 ]] && return 1
@@ -2633,7 +2847,7 @@ cmd_check() {
     fi
     check_depends "$name" || return 1
   fi
-  if [[ "$leak" -ne 0 ]]; then
+  if [[ "$leak" -ne 0 || "$drift" -ne 0 ]]; then
     return 1
   fi
   echo "    OK check $name"
@@ -2722,7 +2936,7 @@ if [[ "$CMD" == "print-nofilter-git-config" ]]; then
 fi
 
 # --- default names ---
-if [[ "$CMD" != "status" && "$CMD" != "upgrade" && ${#NAMES[@]} -eq 0 ]]; then
+if [[ "$CMD" != "status" && "$CMD" != "upgrade" && "$CMD" != "install-kit" && ${#NAMES[@]} -eq 0 ]]; then
   for d in "$ROOT"/*/; do
     [[ -f "${d}libpin.toml" ]] || continue
     base="$(basename "$d")"
@@ -2735,6 +2949,9 @@ fi
 if [[ "$CMD" == "upgrade" ]]; then
   [[ ${#NAMES[@]} -eq 1 ]] || { echo "upgrade needs exactly one NAME" >&2; exit 2; }
   [[ -n "$REF_UPGRADE" ]] || { echo "upgrade needs --ref" >&2; exit 2; }
+fi
+if [[ "$CMD" == "install-kit" ]]; then
+  [[ ${#NAMES[@]} -eq 1 ]] || { echo "install-kit needs exactly one NAME (the pin with installs_kit = true)" >&2; exit 2; }
 fi
 if [[ ${#NAMES[@]} -eq 0 && "$CMD" != "status" ]]; then
   echo "fetch-deps: no libraries with libpin.toml" >&2
@@ -2761,7 +2978,7 @@ run_pin() {
   fi
 }
 
-echo "fetch-deps: cmd=$CMD GIT_HOME=$GIT_HOME version=$LIBPIN_VERSION"
+echo "fetch-deps: cmd=$CMD GIT_HOME=$GIT_HOME (from $GIT_HOME_FROM) version=$LIBPIN_VERSION"
 
 case "$CMD" in
   status)
@@ -2797,6 +3014,9 @@ case "$CMD" in
     ;;
   check)
     for n in "${NAMES[@]}"; do run_pin cmd_check "$n"; done
+    ;;
+  install-kit)
+    run_pin cmd_install_kit "${NAMES[0]}"
     ;;
   outdated)
     for n in "${NAMES[@]}"; do run_pin cmd_outdated "$n"; done

@@ -4,7 +4,7 @@ Channel programs for passing one file from one agent to the next.
 
 | | |
 |--|--|
-| **Upstream** | `davidelang/agent-coordination-tickets` @ `961dd72412633df02826994c75c2eb96b15b033b` (branch `master`) |
+| **Upstream** | `davidelang/agent-coordination-tickets` @ `211d41426c34cd09f6524932ef3429120e20caa3` (branch `master`) |
 | **Profile** | Source plus one build step: `go build` of `src/go/channel` (static, stdlib only, reproducible); the result is committed as `artifact/channel` (sha256 in libpin.toml). |
 | **Host clone** | `/home/dlang/git/agent-coordination-tickets` |
 

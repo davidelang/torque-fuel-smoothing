@@ -103,9 +103,11 @@ shared probes/protected/COUNT
 # Connector pin: docs/rules/channel.md and the /channel skills run artifact/channel-*, so the pin
 # travels with them in the same per-tree commit (the library checkout is never needed).
 # The libpin kit (fetch-deps, get-artifacts, VERSION, libpin-sandbox, libpin-bwrap,
-# libpin-landlock) is vendored from libpin@1a98c91 and shared together so the tools stay
-# in lockstep. Older diverged get-artifacts copies are replaced on publish (use
-# --override on a tree that would otherwise be skipped for an ahead/diverged kit file).
+# libpin-landlock) is pinned in canon by third_party/libpin (libpin.toml, SOURCE.md: bump with
+# fetch-deps upgrade libpin + install-kit libpin; the pin itself stays canon-only) and the
+# installed files are shared together so the tools stay in lockstep. Older diverged kit
+# copies are replaced on publish (use --override on a tree that would otherwise be skipped
+# for an ahead/diverged kit file).
 shared third_party/fetch-deps
 shared third_party/get-artifacts
 shared third_party/VERSION

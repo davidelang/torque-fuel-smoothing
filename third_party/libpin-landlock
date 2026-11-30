@@ -31,7 +31,7 @@ import sys
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
-LIBPIN_VERSION = "2026.10.24"
+LIBPIN_VERSION = "2026.11.30"
 
 # linux/landlock.h
 LANDLOCK_CREATE_RULESET_VERSION = 1 << 0

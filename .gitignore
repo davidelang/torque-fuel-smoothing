@@ -7,3 +7,26 @@ refresh-shell
 .grok/sandbox.toml
 .grok/sandbox.toml.lock
 .grok/sandbox.toml.tmp
+
+# --- orchestration-managed ---
+# Managed by deploy-orchestration from orchestration-example. Keep project-specific ignores outside this block.
+# third_party: ignore checkouts/local state; track tool + pin contract under each lib dir
+third_party/*
+!third_party/fetch-deps
+!third_party/get-artifacts
+!third_party/VERSION
+!third_party/libpin-bwrap
+!third_party/libpin-landlock
+!third_party/libpin-sandbox
+!third_party/README.md
+!third_party/*/
+third_party/*/src/
+third_party/*/status.local
+third_party/*/*.local
+!third_party/*/artifact/lib/
+!third_party/*/artifact/lib/**
+
+# Build writes these from app/src/main/i18n. colors.xml and themes.xml stay tracked.
+app/src/main/res/values/strings.xml
+app/src/main/res/values-*/strings.xml
+# --- end orchestration-managed ---

@@ -9,7 +9,12 @@ if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
 fi
 umask 007
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TODOFILE="$SCRIPT_DIR/TODO.md"
+if [ "$(basename "$SCRIPT_DIR")" = "orch" ]; then
+  ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+else
+  ROOT="$SCRIPT_DIR"
+fi
+TODOFILE="$ROOT/TODO.md"
 [ $# -ge 1 ] && [ -n "$*" ] || { echo "Usage: $(basename "$0") 'exact text of one open - [ ] item'" >&2; exit 2; }
 [ -r "$TODOFILE" ] && [ -w "$TODOFILE" ] || { echo "ERROR: $TODOFILE missing or not writable by $(id -un)" >&2; exit 2; }
 export PAT="$*"
@@ -33,10 +38,10 @@ if [ "$n" -ne 1 ]; then
 fi
 # Temp stays in work-history/ (the directory the planner can write). Not /tmp:
 # a rewrite uses cat onto the target, and /tmp is a tmpfs we do not leave files on.
-if [ -d "$SCRIPT_DIR/work-history" ]; then
-  tmp=$(mktemp "$SCRIPT_DIR/work-history/.TODO.md.XXXXXX")
+if [ -d "$ROOT/work-history" ]; then
+  tmp=$(mktemp "$ROOT/work-history/.TODO.md.XXXXXX")
 else
-  tmp=$(mktemp "$SCRIPT_DIR/.TODO.md.XXXXXX")
+  tmp=$(mktemp "$ROOT/.TODO.md.XXXXXX")
 fi
 trap 'rm -f "$tmp"' EXIT
 awk -v l="$matches" 'NR == l { sub(/\[ \]/, "[x]") } { print }' "$TODOFILE" > "$tmp"

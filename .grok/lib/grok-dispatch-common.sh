@@ -195,8 +195,8 @@ dc_switch_user() {
 dispatch_wrapper_main() {
   local parsed diag="" yes=0 plan=0 as_me=0 dry=0 def branch ans
   local -a fwd=() defaults=() orig=("$@")
-  parsed=$(getopt -n "$DC_PROG" -o d:yUr:l:p:f:R:1N:C:b:m:e:t:T:u:w:c:L:nvh \
-    -l diag:,yes,as-me,role:,launch:,plan:,from-step:,range:,once,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
+  parsed=$(getopt -n "$DC_PROG" -o d:yUr:l:p:f:R:1kN:C:b:m:e:t:T:u:w:c:L:nvh \
+    -l diag:,yes,as-me,role:,launch:,plan:,from-step:,range:,once,redo-claimed,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
     -l agent-bin:,done-tag:,retry-effort:,failure-log-dir:,review-timeout: \
     -- "$@") || { echo "usage: $DC_PROG [-d DIAG | -y] [-U] [dispatcher options]  (-h for help)" >&2; exit 2; }
   eval set -- "$parsed"
@@ -211,7 +211,7 @@ dispatch_wrapper_main() {
       -l|--launch|-f|--from-step|-R|--range|-N|--node|-C|--worktree|-b|--backend|-m|--model|-e|--effort|-t|--max-turns|-T|--timeout|-u|--rules|-w|--review-launch|-c|--channel|-L|--log-dir|--agent-bin|--done-tag|--retry-effort|--failure-log-dir|--review-timeout)
         fwd+=("$1" "$2"); shift 2 ;;
       -n|--dry-run) dry=1; fwd+=("$1"); shift ;;
-      -1|--once|-v|--verbose) fwd+=("$1"); shift ;;
+      -1|--once|-k|--redo-claimed|-v|--verbose) fwd+=("$1"); shift ;;
       --) shift; break ;;
     esac
   done

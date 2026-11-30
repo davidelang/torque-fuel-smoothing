@@ -25,6 +25,15 @@ Then do what its output says, in order, now; it is written for this agent tool a
 
 If the command does not run, prints an error, or its first line is not `how to act:`, reply only `STATUS: BLOCKED <the error, or: channel artifact missing/too old in third_party/agent-coordination-tickets/artifact>` and stop. Do not fetch, build, or work around it.
 
+
+## Watching
+
+Start `channel-arm` (the header's first step) with the monitor tool, `persistent: true`. It keeps running after each `FILE` line (each one wakes you), so the header's restart after a FILE does not apply: do not start it again, and do not wait on it.
+
+## Sending and pinging
+
+`channel-send` (a reply, or a PING's PONG) and `channel-ping --run` (a check-all PING) are each one foreground bash command; wait for that one call to exit. After a send, report that the message was sent (exit 0). Use a long timeout (up to 300000ms; default 120000ms is often too short on a one-in-flight arrow and for `channel-ping --run`, which waits up to 300s for PONGs). Do not poll `get_command_or_subagent_output`. If the command is still running at the foreground limit, one `get_command_or_subagent_output` with a long `timeout_ms` (clamped to 3600000ms) — not a loop, and do not end the turn to wait for a wakeup. If a later wakeup would be expensive, run that same blocking command in a subagent and wait once for the subagent.
+
 ## /channel rebind
 
 David started a new conversation (`/new`) and the old watch is still running without this session. Run exactly:
