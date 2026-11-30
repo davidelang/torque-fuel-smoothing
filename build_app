@@ -114,29 +114,12 @@
 #                       -Pfuelsmoothing.official=<value>. Not applied to --play.
 
 # The Play bundle is release_bundle_path, the file Gradle writes; every step (versionCode query,
-# signing check, play.json for deploy --play) uses that path. play-bundle.aab is an optional
-# human convenience (a symlink at the worktree top for a file picker; Play Console lists *.aab).
-# build_app never reads, requires, creates or rewrites it (it may be tracked; rewriting it would
-# dirty the tree). After a Play build it only warns when the link exists but does not reach the
-# bundle just built.
-PLAY_LINK=play-bundle.aab
+# signing check, play.json for deploy --play) uses that path. A play-bundle.aab symlink may exist
+# for a human; build_app never requires, reads, checks, creates or removes it.
 check_bundle_path() {  # release_bundle_path must be relative and inside the worktree
   case "$1" in
     /*|../*) echo "ERROR: release_bundle_path must be relative and inside the worktree: $1" >&2; exit 1 ;;
   esac
-}
-warn_play_link() {  # warn_play_link BUILT-AAB: a present link that misses the new bundle is reported, never fatal
-  if [ ! -L "$PLAY_LINK" ] && [ ! -e "$PLAY_LINK" ]; then
-    return 0
-  fi
-  if [ ! -L "$PLAY_LINK" ]; then
-    echo "WARNING: $(pwd)/$PLAY_LINK is not a symlink, so it does not reach the bundle $1 (convenience link only; the build is fine)." >&2
-  elif [ ! -r "$PLAY_LINK" ] || [ "$(readlink -f -- "$PLAY_LINK")" != "$(readlink -f -- "$1")" ]; then
-    echo "WARNING: $(pwd)/$PLAY_LINK points at '$(readlink -- "$PLAY_LINK")', not the bundle $1 just built (convenience link only; the build is fine)." >&2
-  else
-    return 0
-  fi
-  echo "  To fix the link: ln -sfn '$1' $PLAY_LINK && git add $PLAY_LINK && git commit -m 'Link $PLAY_LINK to the Play bundle' -- $PLAY_LINK" >&2
 }
 
 # Help before re-exec, JDK lookup, or any build. A failure here is left for the parser below.
@@ -866,7 +849,7 @@ fi
 #   - a build/ directory whose parent holds build.gradle or build.gradle.kts (a Gradle
 #     module's output, e.g. app/build incl. app/build/outputs/build_app/*.json). A source
 #     directory merely named build/ elsewhere is not matched.
-# Not generated: play-bundle.aab (optional convenience link) and app/versionCode.txt (--play bump commit).
+# Not generated: app/versionCode.txt (--play bump commit).
 GENERATED_TOP_DIRS=(.gradle-home .android-shared .gradle-shared build)
 GENERATED_ANY_DEPTH_DIRS=(.gradle .cxx)
 GENERATED_MODULE_DIR=build
@@ -1625,7 +1608,6 @@ os.execvp(sys.argv[1], sys.argv[1:])
     exit 1
   fi
   publish_deliverables "$AAB"
-  warn_play_link "$AAB"
   # Record the bundle for deploy --play (app/build/outputs/build_app/play.json).
   (umask "$BUILD_UMASK"; "$_BA_INFO" stamp-play "$AAB" "$NEW_VERSION_CODE") || exit 1
   version_code="$NEW_VERSION_CODE"

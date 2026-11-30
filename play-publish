@@ -21,18 +21,21 @@ Notes base (must be an ancestor of HEAD), chosen without contacting Play:
   --notes-file FILE  uses FILE; no base commit is needed
   --notes-base REV   git log REV..HEAD
   otherwise          the local moving tag play (master) or <branch>/play (any other branch),
-                     the commit last successfully uploaded by deploy --play
+                     the commit last successfully uploaded by deploy --play;
+                     when that tag is missing, the <branch>-start tag made with the worktree
+                     (e.g. fdroid-compatibility-start). On a branch, master's play tag is
+                     never used.
 
-If that tag is missing, this is an error (nothing uploaded, Play not contacted). Seed a
-lightweight tag on the commit last uploaded to Play, and do not push it:
+If neither tag exists, this is an error naming both (nothing uploaded, Play not contacted).
+Seed a lightweight play tag on the commit last uploaded to Play, and do not push it:
 
   git tag play <commit>            # master
   git tag <branch>/play <commit>   # any other branch
 
 The commit is the @hash in the highest Play release name (for example
 "36 (v0.9.10 @1bd75c80b0f4)"), or pass --notes-base <commit> this once; a successful
-upload creates the tag. Never guesses a branch or HEAD. Not an annotated tag: git describe
-would then pick play as versionName.
+upload creates the play tag. Never guesses a branch or HEAD. Not an annotated tag: git
+describe would then pick play as versionName.
 
 After a successful Play edit commit, the tag is force-moved to this bundle's build commit
 (git tag -f, never pushed), the same way deploy moves deployed / <branch>/deployed after
@@ -234,16 +237,26 @@ def max_version_code(tracks, bundles):
     return max(codes) if codes else 0
 
 
-def play_tag_name():
-    """Moving Play-upload tag: play on master, <branch>/play on any other branch.
-
-    Mirrors deploy's deployed / <branch>/deployed. Detached HEAD is refused: there is no
-    branch to name the tag.
-    """
+def current_branch():
+    """Checked-out branch name. Detached HEAD is refused: there is no branch to name the tags."""
     branch = run(["git", "rev-parse", "--abbrev-ref", "HEAD"]).strip()
     if not branch or branch == "HEAD":
         die("the play tag is play on master and <branch>/play on any other branch; this checkout is detached")
+    return branch
+
+
+def play_tag_name():
+    """Moving Play-upload tag: play on master, <branch>/play on any other branch.
+
+    Mirrors deploy's deployed / <branch>/deployed.
+    """
+    branch = current_branch()
     return "play" if branch == "master" else "%s/play" % branch
+
+
+def start_tag_name():
+    """<branch>-start: the tag made when the worktree was created; notes base before any upload."""
+    return "%s-start" % current_branch()
 
 
 def play_tag_commit(name):
@@ -268,7 +281,7 @@ def move_play_tag(commit):
 def local_notes_base(notes_file, notes_base_arg):
     """Notes base with no Play auth. Returns (commit or None, source).
 
-    source is 'notes-file', 'notes-base', or 'play-tag'.
+    source is 'notes-file', 'notes-base', 'play-tag', or 'start-tag'.
     """
     if notes_file:
         print("Release notes from --notes-file %s (no base commit needed)" % notes_file)
@@ -282,15 +295,21 @@ def local_notes_base(notes_file, notes_base_arg):
         return base, "notes-base"
     name = play_tag_name()
     base = play_tag_commit(name)
+    if base:
+        require_ancestor(base, "tag %s" % name)
+        print("Notes from %s..HEAD (local '%s' tag)" % (base[:12], name))
+        return base, "play-tag"
+    start = start_tag_name()
+    base = play_tag_commit(start)
     if not base:
-        die("no local '%s' tag to start the notes after. Seed a lightweight tag on the commit last "
-            "uploaded to Play (the @hash in the highest Play release name), and do not push it:  "
-            "git tag %s <commit>    Or pass --notes-base <commit> or --notes-file FILE this once; "
-            "a successful ./deploy --play creates the tag. Play is not queried before the notes "
-            "editor; nothing uploaded" % (name, name))
-    require_ancestor(base, "tag %s" % name)
-    print("Notes from %s..HEAD (local '%s' tag)" % (base[:12], name))
-    return base, "play-tag"
+        die("no local '%s' tag and no '%s' tag to start the notes after. Seed a lightweight tag on "
+            "the commit last uploaded to Play (the @hash in the highest Play release name), and do "
+            "not push it:  git tag %s <commit>    Or pass --notes-base <commit> or --notes-file FILE "
+            "this once; a successful ./deploy --play creates the '%s' tag. Play is not queried before "
+            "the notes editor; nothing uploaded" % (name, start, name, name))
+    require_ancestor(base, "tag %s" % start)
+    print("Notes from %s..HEAD (no local '%s' tag yet; using '%s')" % (base[:12], name, start))
+    return base, "start-tag"
 
 
 def get_notes(base, notes_file):
@@ -447,7 +466,7 @@ def main():
     nb = ap.add_mutually_exclusive_group()
     nb.add_argument("--notes-file", metavar="FILE", help="release notes (default: computed from the commits)")
     nb.add_argument("--notes-base", metavar="REV",
-                    help="compute the notes from REV..HEAD instead of the local play tag")
+                    help="compute the notes from REV..HEAD instead of the local play tag (or <branch>-start)")
     ap.add_argument("--dry-run", action="store_true", help="finalize notes, read Play, delete the edit (no upload)")
     ap.add_argument("--work-dir", required=True, metavar="DIR", help="scratch dir for the notes file and manifest copy (never /tmp)")
     a = ap.parse_args()

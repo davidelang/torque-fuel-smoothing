@@ -42,15 +42,17 @@
 #                  edit and delete it. Nothing is uploaded or committed; the play tag is not moved.
 #     -N, --notes-file FILE
 #                  With --play: release notes from FILE instead of $EDITOR (vi when unset) on the git log
-#                  since the local play / <branch>/play tag, minus subjects matching
+#                  since the local play / <branch>/play tag (else <branch>-start), minus subjects matching
 #                  play-notes-exclude(.local) (en-US, max 500 characters; over it, Enter re-edits).
 #                  No base commit is needed with FILE.
 #     -B, --notes-base REV
 #                  With --play: start the git-log notes after REV instead of the local
 #                  play / <branch>/play tag. REV must be an ancestor of HEAD. Not with --notes-file.
-#                  A missing play tag is an error unless --notes-base or --notes-file is given;
-#                  seed it with git tag play <commit> (lightweight, do not push) or pass -B once
-#                  (a successful upload creates the tag).
+#                  Without -B/-N the notes start after the play tag; when it is missing, after
+#                  the <branch>-start tag made with the worktree (master's play tag is never used
+#                  on a branch). Neither tag is an error naming both: seed the play tag with
+#                  git tag <branch>/play <commit> (lightweight, do not push) or pass -B once
+#                  (a successful upload creates the play tag).
 #     -h, --help   Print this usage and exit.
 #
 #   Devices: tablet, emulator -> emulator-5554; phone -> deploy_serial= in project.config;
@@ -89,7 +91,7 @@ options:
   -p, --play             upload the recorded Play bundle to Internal testing and alpha
   -n, --dry-run          with --play: show everything, upload and commit nothing
   -N, --notes-file FILE  with --play: release notes from FILE instead of the editor
-  -B, --notes-base REV   with --play: notes from REV..HEAD (override the local play tag)
+  -B, --notes-base REV   with --play: notes from REV..HEAD (default: play tag, else <branch>-start)
 
 Details: the comment at the top of ./deploy.
 USAGE
