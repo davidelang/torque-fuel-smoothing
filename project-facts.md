@@ -8,6 +8,7 @@
 - Groups: source `./env` (refresh-shell setuid)
 - Android app: `app/` module `:app`. Namespace and Kotlin package `com.davidlang.torque.fuelsmoothing`. applicationId is `com.davidlang.torque.fuelsmoothing` when `-Pfuelsmoothing.official=true` or `FUELSMOOTHING_OFFICIAL=1`, or the given id when `-Pfuelsmoothing.dev.package` is set. Gradle fails when neither or both are set. (Torque plugin; Kotlin + AGP, no Compose/Hilt/KSP)
 - Before adding or changing user-visible wording, translations, or the user manual, read `docs/facts/translations.md`.
+- The vehicle export prompt (`PROMPT.txt`) and format note (`FORMAT.txt`) are English constants in `Curve.kt`. They are not `S()` definition sites and are not translated. The in-app export button stays a normal `S()` string.
 - Compile: `./build_app --standard` only (`assembleDebug` → `app/build/outputs/apk/debug/app-debug.apk`)
 - Human install: `./deploy` (package name read from the APK `package: name=` line; alias `phone` reads gitignored `deploy_serial=`)
 - SDK: gitignored `local.properties` `sdk.dir=` (no machine-path default in scripts)
