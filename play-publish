@@ -13,6 +13,7 @@ library plus the openssl binary (RS256 signing of the service-account JWT); noth
   play-publish --release-name --version-code N --version-name NAME
   play-publish --release-commit NAME
   play-publish --next-base --play-max N --file-base B
+  play-publish --draft-notes [--rev REV]
 
 versionCode policy (Android, every project on this build kit). app/versionCode.txt holds
 the release BASE. Each store versionCode is BASE*10 + DIGIT:
@@ -89,6 +90,16 @@ any Play call. A cut exact tag (no hash) cannot be resolved back to a commit.
                prints "release-commit SHA": the commit a Play release name names (the
                describe -g<hash>, the exact tag, or an older @hash), in this repository.
                No Play call. An unusable name is an error.
+  play-publish --draft-notes [--rev REV]
+               prints the notes deploy --play would put in its editor, for the commits after the
+               notes base (play tag, else <branch>-start) up to REV (default HEAD), cut at whole
+               lines to the 500-character limit. No Play call. build_app --play writes them as
+               the F-Droid changelog of a new release.
+
+F-Droid (projects with fdroid/*.yml): the bundle's build commit may be HEAD's parent when HEAD
+is the recipe commit build_app --play made (android-build-info same-build), and every recipe
+must name that build commit with the bundle's versionCode base (android-build-info fdroid
+check-release); otherwise nothing is uploaded.
 """
 import argparse, base64, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 
@@ -626,7 +637,35 @@ def main_max_version_code():
     return 0
 
 
+def main_draft_notes():
+    ap = argparse.ArgumentParser(
+        prog="play-publish --draft-notes",
+        description="Print the default release notes (commit subjects after the notes base, minus "
+        "play-notes-exclude) up to REV, cut at whole lines to %d characters. No Play call." % NOTES_LIMIT)
+    ap.add_argument("--draft-notes", action="store_true", required=True, help="print the draft notes and exit")
+    ap.add_argument("--rev", default="HEAD", metavar="REV", help="last commit of the notes (default HEAD)")
+    a = ap.parse_args()
+    rev = git_commit(a.rev)
+    if not rev:
+        die("--rev %s is not a commit in this repository" % a.rev)
+    import contextlib
+    with contextlib.redirect_stdout(sys.stderr):
+        base, _source = local_notes_base(None, None)
+    rx = exclude_patterns()
+    subjects = run(["git", "log", "--no-merges", "--format=%s", base + ".." + rev]).splitlines()
+    out = ""
+    for s in ("- %s\n" % x for x in subjects if not any(r.search(x) for r in rx)):
+        if len(out) + len(s) > NOTES_LIMIT:
+            print("NOTE: draft notes cut at %d characters (%d subjects after %s)" % (len(out), len(subjects), base[:12]), file=sys.stderr)
+            break
+        out += s
+    sys.stdout.write(out)
+    return 0
+
+
 def main():
+    if "--draft-notes" in sys.argv:
+        return main_draft_notes()
     if "--max-version-code" in sys.argv:
         return main_max_version_code()
     if "--release-name" in sys.argv:
@@ -646,7 +685,8 @@ def main():
     ap.add_argument("--aab", required=True, metavar="FILE", help="the bundle to upload")
     ap.add_argument("--version-code", required=True, type=int, metavar="N", help="versionCode the build recorded")
     ap.add_argument("--build-commit", required=True, metavar="SHA",
-                    help="full commit recorded in play.json for this bundle (must be HEAD; the play tag moves to it)")
+                    help="full commit recorded in play.json for this bundle (HEAD, or HEAD's parent when HEAD is "
+                    "the F-Droid recipe commit; the play tag moves to it)")
     ap.add_argument("--aapt2", required=True, metavar="PATH", help="aapt2 binary, to read the bundle manifest")
     ap.add_argument("--key", required=True, metavar="SA.json", help="service-account key file")
     nb = ap.add_mutually_exclusive_group()
@@ -676,8 +716,12 @@ def main():
     head = git_commit("HEAD")
     if not head:
         die("HEAD is not a commit")
-    if build_commit != head:
+    # HEAD is the build commit, or the F-Droid recipe commit build_app --play made right after it.
+    info = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android-build-info")
+    if build_commit != head and subprocess.run([info, "same-build", build_commit]).returncode:
         die("--build-commit %s is not HEAD %s (play.json stamp out of date?)" % (build_commit[:12], head[:12]))
+    if subprocess.run([info, "fdroid", "check-release", build_commit, str(vc // 10)]).returncode:
+        die("the F-Droid recipe does not match this bundle (see above); nothing uploaded")
     release_name = format_release_name(vc, vname)
     print("Bundle: %s  versionCode %d  versionName %s" % (pkg, vc, vname))
     print("Release name will be: %s (stamped build %s)" % (release_name, build_commit[:12]))

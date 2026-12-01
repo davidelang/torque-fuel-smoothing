@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""build-skip: the one definition of BUILD INPUT vs NO-BUILD paths for this kit.
+
+build_app uses it to commit without running Gradle; the versionName rule uses it to name the
+newest commit that changed a build input. Both must agree, so both call this file.
+
+  build-skip decide BASE       'SKIP <why>' when every path that differs between BASE and HEAD
+                               is NO-BUILD (or nothing differs) and last-input is the same commit
+                               for BASE and HEAD (the versionName would not change), else
+                               'BUILD <why>'
+  build-skip classify PATH...  one line per path: 'input <path>: <why>' or 'no-build <path>'
+                               (rules read from HEAD)
+  build-skip last-input [REV]  the newest commit in REV's first-parent history (default HEAD)
+                               that changed a build input (diff against its first parent; a
+                               root commit counts as changing everything) or carries the
+                               trailer 'Version-Name: new' (build_app --new-version); rules read
+                               from REV. Prints the full hash; exits 1 when there is none.
+                               The versionName is git describe of this commit
+                               (android-build-info version-name), so a commit that changes no
+                               build input keeps the name, and only committed content counts:
+                               the same answer on any branch, detached and in F-Droid's clone.
+
+A path is a BUILD INPUT when any of these hold (checked first; no no-build entry overrides them):
+  - a Gradle or build_app input at the top level: settings.gradle(.kts), build.gradle(.kts),
+    gradle.properties, gradlew, gradlew.bat, local.properties, project-facts.md (build_app's
+    declarations), project.config, build_app, android-build-info, build-skip,
+    orch/ve-resolve-orch, orch/perm-*, or anything under gradle/, buildSrc/, third_party/;
+  - its name is *.gradle, *.gradle.kts, CMakeLists.txt or *.cmake, at any depth;
+  - it lies under a Gradle module directory other than the root (a directory holding
+    build.gradle or build.gradle.kts), e.g. app/src/**, app/versionCode.txt;
+  - its top-level name (e.g. 'fastlane' for fastlane/x.txt, or 'README.md') appears as a path in
+    the code (comments aside) of any tracked Gradle script, gradle.properties, CMakeLists.txt or
+    *.cmake file, so a build that reads it is never skipped.
+Otherwise it is NO-BUILD only when it matches the no-build list, else it is a BUILD INPUT:
+  - built in: work-history/**, docs/**, fastlane/**, fdroid/**, sandbox/**, plans/**,
+    dev-ai-interaction/**, .grok/**, .agents/**, .gemini/**, .claude/**, roles/**, probes/**,
+    top-level *.md and *.txt, LICENSE*, .gitignore, rules.manifest, rules.manifest.local;
+  - every path the orchestration rules manage (rules.manifest and rules.manifest.local entries
+    of class law, shared, opt, replace, master, local);
+  - project.config build_skip_paths=GLOB... (space separated), read from the commit's tree
+    only: an untracked project.config (the usual case) adds nothing, because the versionName
+    must not depend on a file F-Droid's clone does not have.
+Globs: '*' and '?' stay inside one directory, '**' spans directories.
+Exits 1 on any error (and for last-input with no such commit); 2 on bad usage.
+"""
+import os
+import re
+import subprocess
+import sys
+
+BUILT_IN = ["work-history/**", "docs/**", "fastlane/**", "fdroid/**", "sandbox/**", "plans/**",
+            "dev-ai-interaction/**", ".grok/**", ".agents/**", ".gemini/**", ".claude/**",
+            "roles/**", "probes/**", "*.md", "*.txt", "LICENSE*", ".gitignore",
+            "rules.manifest", "rules.manifest.local"]
+MANIFEST_CLASSES = {"law", "shared", "opt", "replace", "master", "local"}
+TOP_INPUT_FILES = {"settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
+                   "gradle.properties", "gradlew", "gradlew.bat", "local.properties",
+                   "project-facts.md", "project.config", "build_app", "android-build-info",
+                   "build-skip", "orch/ve-resolve-orch"}
+TOP_INPUT_DIRS = ("gradle/", "buildSrc/", "third_party/", "orch/perm-")
+BUILD_SCRIPT_RE = re.compile(r"(^|/)(.*\.gradle|.*\.gradle\.kts|gradle\.properties|CMakeLists\.txt|.*\.cmake)$")
+
+
+def die(msg):
+    print("build-skip: ERROR: %s" % msg, file=sys.stderr)
+    sys.exit(1)
+
+
+def git(*args, ok=(0,)):
+    r = subprocess.run(["git"] + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode not in ok:
+        die("git %s failed: %s" % (" ".join(args), r.stderr.decode(errors="replace").strip()))
+    return r.stdout.decode(errors="replace")
+
+
+def glob_re(g):
+    out, i = "", 0
+    while i < len(g):
+        if g.startswith("**/", i):
+            out += "(?:.*/)?"; i += 3
+        elif g.startswith("**", i):
+            out += ".*"; i += 2
+        elif g[i] == "*":
+            out += "[^/]*"; i += 1
+        elif g[i] == "?":
+            out += "[^/]"; i += 1
+        else:
+            out += re.escape(g[i]); i += 1
+    return re.compile(out + r"\Z")
+
+
+def strip_comments(path, text):
+    """Comments name paths without reading them ('see fdroid/x.yml'); code is what counts.
+    Gradle scripts: /* */ blocks and // comments, each only at line start or after whitespace
+    (a URL's '://' and a glob's '**/*.kt' stay). gradle.properties, CMake: # comments, the same."""
+    if path.endswith((".gradle", ".gradle.kts")):
+        text = re.sub(r"(^|\s)/\*.*?\*/", r"\1", text, flags=re.S | re.M)
+        return re.sub(r"(^|\s)//.*", r"\1", text, flags=re.M)
+    return re.sub(r"(^|\s)#.*", r"\1", text, flags=re.M)
+
+
+def config_globs(rev, files):
+    """project.config build_skip_paths= (first such line, like build_app's cfg), from rev's tree
+    only: the classification must be the same in every clone."""
+    if "project.config" not in files:
+        return []
+    for line in git("show", "%s:project.config" % rev).split("\n"):
+        if line.startswith("build_skip_paths="):
+            return line[len("build_skip_paths="):].replace("\r", "").split()
+    return []
+
+
+# build_app --new-version puts this trailer on its commit: a new versionName (and a real build)
+# although no build input changed. A commit-message trailer, so every clone sees it.
+NEW_VERSION_TRAILER = "Version-Name"
+NEW_VERSION_VALUE = "new"
+
+
+class Rules:
+    """The classification, read from one commit's tree (rev)."""
+
+    def __init__(self, rev):
+        files = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0") if p]
+        self.module_dirs = {os.path.dirname(p) for p in files
+                            if os.path.basename(p) in ("build.gradle", "build.gradle.kts") and "/" in p}
+        texts = [strip_comments(p, git("show", "%s:%s" % (rev, p))) for p in files if BUILD_SCRIPT_RE.search(p)]
+        self.scripts = "\n".join(texts)
+        globs = list(BUILT_IN)
+        for name in ("rules.manifest", "rules.manifest.local"):
+            if name not in files:
+                continue
+            for n, line in enumerate(git("show", "%s:%s" % (rev, name)).split("\n"), 1):
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split()
+                if len(parts) != 2:
+                    die("%s:%s:%d: expected '<class> <path>', got: %s" % (rev, name, n, s))
+                if parts[0] in MANIFEST_CLASSES:
+                    globs.append(parts[1])
+        self.allow = [glob_re(g) for g in globs + config_globs(rev, files)]
+
+    def why_input(self, p):
+        """None for a NO-BUILD path, else why it is a build input."""
+        if p in TOP_INPUT_FILES or p.startswith(TOP_INPUT_DIRS):
+            return "a Gradle/build_app input"
+        if BUILD_SCRIPT_RE.search(p):
+            return "a build script"
+        d = os.path.dirname(p)
+        while d:
+            if d in self.module_dirs:
+                return "under Gradle module %s/" % d
+            d = os.path.dirname(d)
+        top = p.split("/", 1)[0]
+        if re.search(r"(^|[^A-Za-z0-9_.-])%s($|[/\"'])" % re.escape(top), self.scripts, re.M):
+            return "'%s' is named in a Gradle/CMake script" % top
+        if not any(r.match(p) for r in self.allow):
+            return "not on the no-build list"
+        return None
+
+
+def changed(a, b):
+    return sorted({p for p in git("diff", "--name-only", "--no-renames", "-z", a, b).split("\0") if p})
+
+
+def last_input(rev):
+    """Full hash of the newest first-parent commit of rev that changed a build input or carries
+    the new-version trailer; dies when there is none."""
+    rules = Rules(rev)
+    fmt = "%H %P%x00%(trailers:key=" + NEW_VERSION_TRAILER + ",valueonly,separator=%x2C)%x00"
+    out = git("log", "--first-parent", "--format=" + fmt, rev).split("\0")
+    for i in range(0, len(out) - 1, 2):
+        ids = out[i].strip().split()
+        forced = NEW_VERSION_VALUE in [v.strip() for v in out[i + 1].split(",")]
+        if len(ids) == 1 or forced:
+            return ids[0]  # a root commit added everything
+        if any(rules.why_input(p) for p in changed(ids[1], ids[0])):
+            return ids[0]
+    die("no commit in %s changed a build input" % rev)
+
+
+def main(argv):
+    if not argv:
+        print(__doc__, file=sys.stderr)
+        return 2
+    cmd, args = argv[0], argv[1:]
+    if cmd == "decide" and len(args) == 1:
+        base = args[0]
+        rules = Rules("HEAD")
+        paths = changed(base, "HEAD")
+        for p in paths:
+            why = rules.why_input(p)
+            if why:
+                print("BUILD %s: %s" % (p, why))
+                return 0
+        src_head, src_base = last_input("HEAD"), last_input(base)
+        if src_head != src_base:
+            print("BUILD the versionName changes: build inputs last changed at %s, at %s for %s"
+                  % (src_head[:9], src_base[:9], base))
+            return 0
+        if not paths:
+            print("SKIP nothing differs from %s" % base)
+        else:
+            shown = ", ".join(paths[:6]) + (" (+%d more)" % (len(paths) - 6) if len(paths) > 6 else "")
+            print("SKIP %d path(s) since %s, none a build input: %s" % (len(paths), base, shown))
+        return 0
+    if cmd == "classify" and args:
+        rules = Rules("HEAD")
+        for p in args:
+            why = rules.why_input(p)
+            print("input %s: %s" % (p, why) if why else "no-build %s" % p)
+        return 0
+    if cmd == "last-input" and len(args) <= 1:
+        print(last_input(args[0] if args else "HEAD"))
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

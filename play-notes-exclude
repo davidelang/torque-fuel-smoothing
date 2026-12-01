@@ -3,6 +3,9 @@
 # project; add project-only patterns to play-notes-exclude.local in the project.
 # build_app --play versionCode bump ("versionCode base 40, Play 400 (play build)"; older: "versionCode 39 (play build)")
 ^versionCode (base [0-9]+, Play )?[0-9]+ \(play build\)$
+# build_app --play F-Droid recipe commit, and prepare-pr-rewrite --fdroid's retarget commit
+^F-Droid recipe for versionCode base [0-9]+ \(play build\)$
+^Point the F-Droid recipe at [0-9a-f]+\b
 # deploy-orchestration publishing rules and build scripts from orchestration-example
 ^rules: sync from .+@[0-9a-f]+$
 ^rules: install build-examples/\S+ from \S+@[0-9a-f]+$

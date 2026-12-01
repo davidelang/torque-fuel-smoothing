@@ -20,11 +20,12 @@ applicationId, versionName). Nothing comes from project.config, no app id is har
                              output present afterwards was produced by this run)
   stamp standard|test        after gradle: record that build's APKs (commit, metadata, sha256) in
                              app/build/outputs/build_app/<kind>.json; fails if anything is missing
-  select standard|test       for deploy: check the stamp against HEAD, the files and (test) the
-                             standard stamp, then print 'app <apk>' / 'instr <apk> <id>' lines
+  select standard|test       for deploy: check the stamp against HEAD (or HEAD's same build, see
+                             same-build), the files and (test) the standard stamp, then print
+                             'app <apk>' / 'instr <apk> <id>' lines
   stamp-play AAB VERSIONCODE after build_app --play: record the signed bundle (commit, path,
                              sha256, Play versionCode = base*10) in app/build/outputs/build_app/play.json
-  select play                for deploy --play: check that stamp against HEAD and the file, then
+  select play                for deploy --play: check that stamp against HEAD (or same-build) and the file, then
                              print 'bundle <aab> <versionCode> <commit>'
   unit-report DIR GRADLE_RC TASK...
                              after build_app's unit-test gradle call (TASKs): read the Test tasks its init
@@ -32,7 +33,40 @@ applicationId, versionName). Nothing comes from project.config, no app id is har
                              its message, write that to app/build/outputs/build_app/unit-tests.txt;
                              exit 1 when a test failed, gradle failed, or no test task was in the
                              graph
+  version-name [REV]         the versionName of REV (default HEAD): VERSION_NAME_CMD below run on
+                             version-source REV; every app's gradle file runs this command too. It
+                             depends only on committed content (and the annotated release tags),
+                             never on the checked-out branch or the clone.
+  version-source [REV]       the commit REV's build is named after: 'build-skip last-input REV',
+                             the newest first-parent commit that changed a build input or carries
+                             'Version-Name: new' (build_app -N). A docs/TODO/recipe-only commit
+                             keeps its parent's source, so name and BuildConfig stay the same.
+  same-build COMMIT          exit 0 when HEAD is COMMIT or a descendant that changes only F-Droid
+                             recipe paths (RECIPE_PATHS): a build recorded at COMMIT is HEAD's build
+  fdroid list                print the tracked F-Droid recipes (fdroid/*.yml at HEAD), one per line
+  fdroid show                per recipe: 'PATH COMMIT BASE CURRENTVERSION' (COMMIT as written)
+  fdroid update COMMIT BASE  after build_app --play: point every recipe at COMMIT (each Builds entry:
+                             commit, versionName, versionCode BASE*10 + its own flavor digit;
+                             CurrentVersion, CurrentVersionCode likewise) and write the missing
+                             fastlane changelogs/<code>.txt for those codes from stdin. Prints the
+                             paths it changed (nothing when the recipes already say that).
+  fdroid retarget COMMIT     history rewrite: point every recipe at COMMIT (an ancestor of HEAD whose
+                             app/versionCode.txt is the recipe's base), versionCodes unchanged.
+                             Prints the paths it changed.
+  fdroid check [REV]         every recipe at REV (default HEAD) names a commit that is an ancestor of
+                             REV, whose app/versionCode.txt is the recipe's base and whose versionName
+                             is the recipe's; CurrentVersion/CurrentVersionCode agree and the
+                             changelog for CurrentVersionCode exists. No recipe: nothing to check.
+  fdroid check-release COMMIT BASE
+                             deploy --play: fdroid check at HEAD, and every recipe names COMMIT (the
+                             bundle's build commit) with versionCode base BASE.
 Exit 1 with an ERROR line on any problem.
+
+F-Droid recipe (fdroid/<appid>.yml, the copy submitted to F-Droid's metadata repo): one Builds entry
+per APK, each with 'versionName:', 'versionCode:' (base*10 + flavor digit 1-9) and 'commit:' at the
+entry's own indent, plus top-level 'CurrentVersion:' and 'CurrentVersionCode:'. A commit cannot name
+itself, so the recipe names the release revision (the --play build commit) and is committed right
+after it; nothing between them but recipe paths.
 """
 import hashlib, json, os, re, shutil, subprocess, sys
 
@@ -269,7 +303,7 @@ def select(d, kind):
         if std["commit"] != s["commit"] and is_ancestor(s["commit"], std["commit"]):
             die("the test build (%s) is from an earlier commit than the regular build (%s); run ./build_app --test"
                 % (s["commit"][:12], std["commit"][:12]))
-        if s["commit"] != head:
+        if same_build(s["commit"]):
             die("the test build is from %s, not HEAD %s; run ./build_app --test" % (s["commit"][:12], head[:12]))
         std_ids = {e["application_id"] for e in std["entries"] if e["role"] == "app"}
         for e in s["entries"]:
@@ -306,7 +340,7 @@ def select_play():
     for k in ("commit", "aab", "sha256", "version_code"):
         if k not in s:
             die("%s/play.json lacks '%s'; run ./build_app --play" % (STAMP_DIR, k))
-    if s["commit"] != head:
+    if same_build(s["commit"]):  # HEAD, or the F-Droid recipe commit build_app --play made right after it
         die("the Play bundle is from %s, not HEAD %s; run ./build_app --play" % (s["commit"][:12], head[:12]))
     if not os.path.isfile(s["aab"]):
         die("%s (recorded by the play build) is missing; run ./build_app --play" % s["aab"])
@@ -406,7 +440,320 @@ def unit_report(unit_dir, gradle_rc, task_names):
     sys.stdout.write(text)
     return 1 if failed or rc != 0 else 0
 
+# versionName rule (one definition; app/build.gradle(.kts) runs 'android-build-info version-name',
+# F-Droid too): git describe of version_source(rev), the newest commit that changed a build input
+# as build-skip defines it (the no-build commit uses the same file, so a skipped build never
+# changes the name). Annotated tags only (lightweight builds/play/backup tags never count), never a branch-start tag
+# (some are annotated) or a '+' tag, and a fixed 9-digit hash: git's automatic abbreviation grows
+# with the object count, so a fresh clone (F-Droid's) could print a shorter hash than this one.
+VERSION_NAME_CMD = ["git", "describe", "--always", "--abbrev=9", "--exclude", "*+*", "--exclude", "*-start"]
+
+BUILD_SKIP = os.path.join(os.path.dirname(os.path.realpath(__file__)), "build-skip")
+
+def version_source(rev="HEAD"):
+    if not os.path.isfile(BUILD_SKIP):
+        die("%s is missing (it ships with android-build-info in the android-gradle build kit)" % BUILD_SKIP)
+    r = subprocess.run([sys.executable, BUILD_SKIP, "last-input", rev], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        die("build-skip last-input %s failed: %s" % (rev, r.stderr.decode(errors="replace").strip()))
+    src = r.stdout.decode().strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", src):
+        die("build-skip last-input %s printed %r, not a commit" % (rev, src))
+    return src
+
+def version_name(rev="HEAD"):
+    name = git(*VERSION_NAME_CMD[1:], version_source(rev)).strip()
+    if not name:
+        die("git describe printed nothing for %s" % rev)
+    return name
+
+RECIPE_RX = re.compile(r"fdroid/[^/]+\.yml")
+CHANGELOG_DIR = "fastlane/metadata/android/en-US/changelogs"
+CHANGELOG_RX = re.compile(r"fastlane/metadata/android/[^/]+/changelogs/[0-9]+\.txt")
+
+def recipe_path(p):
+    """F-Droid recipe paths: the recipe itself and fastlane changelogs (no build input)."""
+    return bool(RECIPE_RX.fullmatch(p) or CHANGELOG_RX.fullmatch(p))
+
+def same_build(commit, head="HEAD"):
+    """'' when HEAD is commit or descends from it through recipe-only changes, else the reason."""
+    c = git("rev-parse", "--verify", commit + "^{commit}").strip()
+    h = git("rev-parse", "--verify", head + "^{commit}").strip()
+    if c == h:
+        return ""
+    if not is_ancestor(c, h):
+        return "%s is not an ancestor of HEAD %s" % (c[:12], h[:12])
+    # Every commit after the build changes recipe paths and nothing else (no merges, no empty commits).
+    for x in git("rev-list", "--parents", "%s..%s" % (c, h)).split("\n"):
+        if not x:
+            continue
+        ids = x.split()
+        if len(ids) != 2:
+            return "%s after %s is a merge" % (ids[0][:12], c[:12])
+        changed = [p for p in git("diff", "--name-only", "-z", "--no-renames", ids[1], ids[0]).split("\0") if p]
+        other = [p for p in changed if not recipe_path(p)]
+        if other:
+            return "HEAD %s changes %s since %s (more than the F-Droid recipe)" % (h[:12], ", ".join(other[:5]), c[:12])
+        if not changed:
+            return "%s after %s changes nothing (a later commit, not the build's)" % (ids[0][:12], c[:12])
+    return ""
+
+def recipes(rev="HEAD"):
+    return sorted(p for p in git("ls-tree", "-r", "-z", "--name-only", rev, "--", "fdroid").split("\0")
+                  if p and RECIPE_RX.fullmatch(p))
+
+YAML_NUM_RX = re.compile(r"[-+]?(\.[0-9]+|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?|0[xob][0-9a-fA-F_]+|[0-9:]+")
+YAML_WORDS = {"y", "n", "yes", "no", "true", "false", "on", "off", "null", "~"}
+
+def yaml_scalar(v):
+    """v as a YAML plain scalar when that reads back as the same string, else single-quoted."""
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._+-]*", v) and not YAML_NUM_RX.fullmatch(v) and v.lower() not in YAML_WORDS:
+        return v
+    return "'%s'" % v.replace("'", "''")
+
+def unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+        return v[1:-1].replace("''", "'") if v[0] == "'" else v[1:-1]
+    return v
+
+ENTRY_KEYS = ("versionName", "versionCode", "commit")
+TOP_KEYS = ("CurrentVersion", "CurrentVersionCode")
+
+def parse_recipe(path, text):
+    """{'lines', 'entries': [{key: (line index, value)}], 'top': {key: (line index, value)}}."""
+    lines = text.split("\n")
+    top, entries, in_builds, cur, key_indent = {}, [], False, None, None
+    for i, l in enumerate(lines):
+        if not l.strip() or l.lstrip().startswith("#"):
+            continue
+        if not l[0].isspace() and not (in_builds and l.startswith("-")):
+            k = l.split(":", 1)[0]
+            in_builds = k == "Builds"
+            cur = None
+            if k in TOP_KEYS:
+                if k in top:
+                    die("%s: %s appears twice" % (path, k))
+                top[k] = (i, unquote(l.split(":", 1)[1].split(" #", 1)[0]))
+            continue
+        if not in_builds:
+            continue
+        m = re.match(r"^(\s*)-\s+(\S.*)$", l)
+        if m and (cur is None or len(m.group(1)) + 2 == key_indent or len(m.group(1)) < key_indent):
+            cur, key_indent = {}, len(m.group(1)) + 2
+            entries.append(cur)
+            rest = m.group(2)
+        elif cur is not None and len(l) - len(l.lstrip()) == key_indent:
+            rest = l.strip()
+        else:
+            continue
+        k, sep, v = rest.partition(":")
+        if sep and k in ENTRY_KEYS:
+            if k in cur:
+                die("%s: a Builds entry has %s twice" % (path, k))
+            cur[k] = (i, unquote(v.split(" #", 1)[0]))
+    if not entries:
+        die("%s has no Builds entries" % path)
+    for n, e in enumerate(entries, 1):
+        miss = [k for k in ENTRY_KEYS if k not in e]
+        if miss:
+            die("%s: Builds entry %d lacks %s" % (path, n, ", ".join(miss)))
+        if not re.fullmatch(r"[1-9][0-9]*", e["versionCode"][1]):
+            die("%s: Builds entry %d versionCode '%s' is not a positive integer" % (path, n, e["versionCode"][1]))
+        if int(e["versionCode"][1]) % 10 == 0:
+            die("%s: Builds entry %d versionCode %s ends in 0, the Play AAB digit; F-Droid APKs use "
+                "base*10 + 1..9 (1 armeabi-v7a, 2 arm64-v8a, 3 x86_64)" % (path, n, e["versionCode"][1]))
+    for k in TOP_KEYS:
+        if k not in top:
+            die("%s lacks %s" % (path, k))
+    return {"lines": lines, "entries": entries, "top": top}
+
+def set_value(lines, idx, value):
+    """Replace the value on line idx; an int is written as a YAML integer, a str as a string."""
+    l = lines[idx]
+    k, _, _ = l.partition(":")
+    lines[idx] = "%s: %s" % (k, value if isinstance(value, int) else yaml_scalar(value))
+
+def file_base(rev):
+    p = subprocess.run(["git", "show", "%s:app/versionCode.txt" % rev], capture_output=True, text=True)
+    if p.returncode:
+        die("app/versionCode.txt is not in %s" % rev[:12])
+    v = p.stdout.strip()
+    if not re.fullmatch(r"[0-9]+", v):
+        die("app/versionCode.txt at %s is '%s', not an integer" % (rev[:12], v))
+    return int(v)
+
+def recipe_base(path, r):
+    bases = {int(e["versionCode"][1]) // 10 for e in r["entries"]}
+    if len(bases) != 1:
+        die("%s: the Builds entries name different versionCode bases %s" % (path, sorted(bases)))
+    return bases.pop()
+
+def write_recipe(path, r, commit, vname, base):
+    lines = r["lines"]
+    codes = []
+    for e in r["entries"]:
+        code = base * 10 + int(e["versionCode"][1]) % 10
+        codes.append(code)
+        set_value(lines, e["versionCode"][0], code)
+        set_value(lines, e["versionName"][0], vname)
+        set_value(lines, e["commit"][0], commit)
+    cur = r["top"]["CurrentVersionCode"][1]
+    if not re.fullmatch(r"[0-9]+", cur):
+        die("%s: CurrentVersionCode '%s' is not an integer" % (path, cur))
+    set_value(lines, r["top"]["CurrentVersion"][0], vname)
+    set_value(lines, r["top"]["CurrentVersionCode"][0], base * 10 + int(cur) % 10)
+    text = "\n".join(lines)
+    old = open(path).read()
+    if text != old:
+        with open(path, "w") as f:
+            f.write(text)
+        return codes, True
+    return codes, False
+
+def load_recipe(path):
+    if not os.path.isfile(path):
+        die("%s is tracked but missing from the worktree" % path)
+    return parse_recipe(path, open(path).read())
+
+def fdroid_update(commit, base_s):
+    paths = recipes()
+    if not paths:
+        return
+    if git("status", "--porcelain", "--", *paths, CHANGELOG_DIR).strip():
+        die("uncommitted changes in the F-Droid recipe paths; commit or remove them first:\n" +
+            git("status", "--porcelain", "--", *paths, CHANGELOG_DIR))
+    if not re.fullmatch(r"[1-9][0-9]*", base_s):
+        die("versionCode base '%s' is not a positive integer" % base_s)
+    base = int(base_s)
+    c = git("rev-parse", "--verify", commit + "^{commit}").strip()
+    if not is_ancestor(c, "HEAD"):
+        die("%s is not an ancestor of HEAD; the recipe must name a commit on this branch" % c[:12])
+    if file_base(c) != base:
+        die("app/versionCode.txt at %s is %d, not base %d" % (c[:12], file_base(c), base))
+    vname = version_name(c)
+    notes = sys.stdin.read().strip()
+    if not notes:
+        die("no changelog text on stdin")
+    changed, codes = [], set()
+    for p in paths:
+        cs, did = write_recipe(p, load_recipe(p), c, vname, base)
+        codes.update(cs)
+        if did:
+            changed.append(p)
+    for code in sorted(codes):
+        cl = os.path.join(CHANGELOG_DIR, "%d.txt" % code)
+        if not os.path.exists(cl):
+            os.makedirs(CHANGELOG_DIR, exist_ok=True)
+            with open(cl, "w") as f:
+                f.write(notes + "\n")
+            changed.append(cl)
+    for p in changed:
+        print(p)
+
+def fdroid_retarget(commit):
+    paths = recipes()
+    if not paths:
+        die("no F-Droid recipe (fdroid/*.yml) is tracked here")
+    if git("status", "--porcelain", "--", *paths).strip():
+        die("uncommitted changes in %s; commit or remove them first" % " ".join(paths))
+    c = git("rev-parse", "--verify", commit + "^{commit}").strip()
+    if not is_ancestor(c, "HEAD"):
+        die("%s is not an ancestor of HEAD" % c[:12])
+    vname = version_name(c)
+    changed = []
+    for p in paths:
+        r = load_recipe(p)
+        base = recipe_base(p, r)
+        if file_base(c) != base:
+            die("%s is versionCode base %d but app/versionCode.txt at %s is %d; that commit cannot build this "
+                "release (a new release needs ./build_app --play)" % (p, base, c[:12], file_base(c)))
+        if write_recipe(p, r, c, vname, base)[1]:
+            changed.append(p)
+    for p in changed:
+        print(p)
+
+def fdroid_check(rev="HEAD", release=None, release_base=None):
+    r0 = git("rev-parse", "--verify", rev + "^{commit}").strip()
+    problems = []
+    for p in recipes(r0):
+        r = parse_recipe(p, git("show", "%s:%s" % (r0, p)))
+        base = recipe_base(p, r)
+        commits = {e["commit"][1] for e in r["entries"]}
+        if len(commits) != 1:
+            problems.append("%s: the Builds entries name different commits %s" % (p, sorted(commits)))
+            continue
+        want = commits.pop()
+        q = subprocess.run(["git", "rev-parse", "-q", "--verify", want + "^{commit}"], capture_output=True, text=True)
+        if q.returncode:
+            problems.append("%s: commit %s is not in this repository" % (p, want))
+            continue
+        c = q.stdout.strip()
+        if not is_ancestor(c, r0):
+            problems.append("%s: commit %s is not on this branch (not an ancestor of %s), e.g. after a history "
+                            "rewrite; fix: ./orch/prepare-pr-rewrite --fdroid (or ./build_app --play for a new "
+                            "release)" % (p, c[:12], r0[:12]))
+            continue
+        if file_base(c) != base:
+            problems.append("%s: versionCode base %d but app/versionCode.txt at %s is %d" % (p, base, c[:12], file_base(c)))
+        if release and (c != release or base != release_base):
+            problems.append("%s names %s (versionCode base %d), not this Play bundle's build %s (base %d); "
+                            "./build_app --play writes it right after the bundle's build commit"
+                            % (p, c[:12], base, release[:12], release_base))
+        vname = version_name(c)
+        names = {e["versionName"][1] for e in r["entries"]} | {r["top"]["CurrentVersion"][1]}
+        if names != {vname}:
+            problems.append("%s: versionName %s but %s builds as %s; fix: ./orch/prepare-pr-rewrite --fdroid"
+                            % (p, " / ".join(sorted(names)), c[:12], vname))
+        codes = {int(e["versionCode"][1]) for e in r["entries"]}
+        cur = r["top"]["CurrentVersionCode"][1]
+        if not re.fullmatch(r"[0-9]+", cur) or int(cur) not in codes:
+            problems.append("%s: CurrentVersionCode %s is none of the Builds versionCodes %s" % (p, cur, sorted(codes)))
+        elif subprocess.run(["git", "cat-file", "-e", "%s:%s/%s.txt" % (r0, CHANGELOG_DIR, cur)]).returncode:
+            problems.append("%s: no changelog %s/%s.txt for CurrentVersionCode" % (p, CHANGELOG_DIR, cur))
+        if not problems:
+            print("fdroid-ok %s commit %s versionName %s versionCodes %s" % (p, c[:12], vname, ",".join(map(str, sorted(codes)))))
+    if problems:
+        die("F-Droid recipe check failed at %s:\n  %s" % (r0[:12], "\n  ".join(problems)))
+
 def main(argv):
+    if argv[:1] == ["version-name"] and len(argv) <= 2:
+        print(version_name(argv[1] if len(argv) == 2 else "HEAD"))
+        return 0
+    if argv[:1] == ["version-source"] and len(argv) <= 2:
+        print(version_source(argv[1] if len(argv) == 2 else "HEAD"))
+        return 0
+    if len(argv) == 2 and argv[0] == "same-build":
+        why = same_build(argv[1])
+        if why:
+            die("the build recorded at %s is not HEAD's build: %s" % (argv[1][:12], why))
+        return 0
+    if argv == ["fdroid", "list"]:
+        for p in recipes():
+            print(p)
+        return 0
+    if argv == ["fdroid", "show"]:
+        for p in recipes():
+            r = load_recipe(p)
+            commits = sorted({e["commit"][1] for e in r["entries"]})
+            if len(commits) != 1:
+                die("%s: the Builds entries name different commits %s" % (p, commits))
+            print("%s %s %d %s" % (p, commits[0], recipe_base(p, r), r["top"]["CurrentVersion"][1]))
+        return 0
+    if len(argv) == 4 and argv[:2] == ["fdroid", "update"]:
+        fdroid_update(argv[2], argv[3])
+        return 0
+    if len(argv) == 3 and argv[:2] == ["fdroid", "retarget"]:
+        fdroid_retarget(argv[2])
+        return 0
+    if argv[:2] == ["fdroid", "check"] and len(argv) <= 3:
+        fdroid_check(argv[2] if len(argv) == 3 else "HEAD")
+        return 0
+    if len(argv) == 4 and argv[:2] == ["fdroid", "check-release"]:
+        if not re.fullmatch(r"[1-9][0-9]*", argv[3]):
+            die("versionCode base '%s' is not a positive integer" % argv[3])
+        fdroid_check("HEAD", git("rev-parse", "--verify", argv[2] + "^{commit}").strip(), int(argv[3]))
+        return 0
     if len(argv) == 3 and argv[0] == "stamp-play":
         stamp_play(argv[1], argv[2])
         return 0

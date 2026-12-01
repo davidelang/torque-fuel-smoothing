@@ -54,14 +54,20 @@
 #        'git rm --cached' command to untrack them (never run by build_app).
 #     3. Integrity check: the tree must be clean (generated paths aside); every build comes
 #        from that one commit.
+#        No-build commit: when this run committed, no Play build, release tag or -N is selected,
+#        and nothing changed since the builds tag is a build input (./build-skip decides; docs,
+#        work-history, fastlane, fdroid, orchestration rule files...), it stops here with
+#        'NO BUILD' and the reason; the builds tag stays. project.config: build_skip=off,
+#        build_skip_paths=GLOB... (extra no-build paths; only a committed project.config counts,
+#        because the versionName rule must read the same in every clone).
 #     4. Play only. If a Play build is selected, query Play for the highest versionCode
 #        (all tracks and uploaded bundles, same service-account as deploy --play) as the
 #        invoking user, BEFORE any re-exec as coder_user (play_service_account_json is
 #        typically mode 640 and not readable by coder_user). The integer is passed to the
 #        coder_user phase; that phase must not open the key. If the query fails, or the
 #        value is missing after re-exec, nothing is built or committed (no fallback to the
-#        local file). After re-exec: testing-version y/N (only on a branch with a
-#        BRANCH-start tag); then password prompts.
+#        local file). After re-exec: feature-branch y/N (only on a branch with a
+#        BRANCH-start tag, i.e. not a release branch); then password prompts.
 #     5. Play only, before any gradle work: app/versionCode.txt holds the versionCode BASE
 #        (policy: store versionCode = base*10 + digit; 0 Play AAB, 1 armeabi-v7a,
 #        2 arm64-v8a, 3 x86_64, 4-9 reserved; the project's gradle file computes them; see
@@ -81,10 +87,9 @@
 #        those fixed parts do not fit, it stops before any gradle work (the bump stays).
 #     6. --release-tag only: an annotated tag of that name is created on the commit the builds
 #        will use (the bump commit when --play is selected). Refused when the name is missing,
-#        already exists, is 'builds' or '*/builds', is 'play' or '*/play', ends in '-start', contains '+', or this
-#        branch has a <branch>-start tag (that describe would hide the release name), or, without
-#        --play, when HEAD already has another annotated tag (describe could pick it). A failed
-#        run deletes the tag this run created. There is no prompt.
+#        already exists, is 'builds' or '*/builds', is 'play' or '*/play', ends in '-start', contains '+',
+#        or, without --play, when HEAD already has another annotated tag (describe could pick it).
+#        A failed run deletes the tag this run created. There is no prompt.
 #     7. Unit tests, on every run (also --play alone), before any packaging: one gradle call of
 #        the '- **Unit tests:**' tasks with --continue, so every test task runs. Any failure
 #        lists every failing test with its message (also in app/build/outputs/build_app/
@@ -92,7 +97,28 @@
 #        A bump commit and the commit phase's commit stay; a release tag is deleted.
 #     8. Builds in sequence: standard, test, play. The first failure stops everything. They
 #        use the same Gradle daemon as the unit tests, so nothing is compiled twice.
-#     9. The builds tag moves only after every selected build succeeded.
+#     9. Play only, F-Droid recipe (fdroid/*.yml tracked; none: skipped): after every selected
+#        build succeeded, 'android-build-info fdroid update' points each recipe at the build
+#        commit (versionCode base*10 + each entry's flavor digit, versionName, commit,
+#        CurrentVersion, CurrentVersionCode) and writes the missing fastlane changelogs for the
+#        new codes (the draft notes, 'play-publish --draft-notes', computed before gradle). It is
+#        committed alone as "F-Droid recipe for versionCode base B (play build)". A commit cannot
+#        name itself, so the build commit is the release revision and the recipe commit follows
+#        it with nothing else in between; deploy and deploy --play accept that HEAD
+#        (android-build-info same-build) and deploy --play checks the recipe names the bundle.
+#    10. The builds tag moves only after every selected build succeeded (to HEAD: with step 9 the
+#        recipe commit, whose build inputs are the build commit's).
+#
+# versionName (every build, the gradle file, F-Droid): 'android-build-info version-name', i.e.
+# git describe --always --abbrev=9 --exclude '*+*' --exclude '*-start' of the newest commit that
+# changed a build input ('build-skip last-input': the same build-input rule as the no-build
+# commit in step 3). A commit that changes only no-build paths (docs, TODO, logs, F-Droid recipe)
+# keeps the name, so the APK, BuildConfig and Gradle's up-to-date state stay the same. It depends
+# only on committed content and annotated release tags, never on the checked-out branch, so a
+# commit has one name on its branch, detached, after a merge, and in F-Droid's clone.
+# -N/--new-version forces a new name and a real build anyway: this run's commit (an empty one when
+# nothing else is committed) gets the trailer 'Version-Name: new', which build-skip counts as a
+# build input. --release-tag implies it, so the tag is on the commit the name is described from.
 #
 # Multi-user mode (a smudged project.config): every build, in every mode (--standard, --test,
 # --play, the default), runs as coder_user, so app/build, .gradle and the deliverables always have
@@ -134,7 +160,7 @@ check_bundle_path() {  # release_bundle_path must be relative and inside the wor
 }
 
 # Help before re-exec, JDK lookup, or any build. A failure here is left for the parser below.
-USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-p] [-T NAME] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
+USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-p] [-N] [-T NAME] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
 _ba_usage() {
   cat <<EOF
 $USAGE_LINE
@@ -149,7 +175,10 @@ options:
   -s, --standard               the app's standard build
   -t, --test                   the app's test build
   -p, --play, --bundle         signed Play AAB (versionCode base from Play, Play code base*10; needs a terminal for the passwords)
-  -T, --release-tag NAME       annotated tag on the commit these builds use
+  -N, --new-version            new versionName and a real build although only no-build paths
+                               (docs, TODO, logs, recipe) changed: this run's commit, or an
+                               empty one, gets the trailer 'Version-Name: new'
+  -T, --release-tag NAME       annotated tag on the commit these builds use (implies -N)
   -c, --signing-config FILE    single-user Play signing: key=value file
   -K, --release-keystore V     single-user Play signing: release_keystore
   -A, --release-key-alias V    single-user Play signing: release_key_alias
@@ -174,14 +203,14 @@ _ba_help_if_asked() {
     [ "$a" = "--" ] && break
     pre+=("$a")
   done
-  if ! err=$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>&1 >/dev/null); then
+  if ! err=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>&1 >/dev/null); then
     if printf '%s\n' "$err" | grep -q 'requires an argument'; then
       return 0
     fi
     bad=$(printf '%s\n' "$err" | sed -n "s/.*'\\([^']*\\)'.*/\\1/p" | head -1)
     _ba_bad_option "${bad:-?}"
   fi
-  parsed="$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"})"
+  parsed="$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"})"
   eval set -- "$parsed"
   while true; do
     case "$1" in
@@ -260,7 +289,7 @@ _ba_play_will_run() {
     [ "$a" = "--" ] && break
     pre+=("$a")
   done
-  if ! parsed=$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>/dev/null); then
+  if ! parsed=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>/dev/null); then
     return 1
   fi
   eval set -- "$parsed"
@@ -507,6 +536,7 @@ BUILD_PLAY=false
 FLAG_SEEN=false
 RELEASE_TAG=""
 RELEASE_TAG_CREATED=false
+FORCE_NEW_VERSION=false  # -N/--new-version, or implied by --release-tag
 # Single-user Play signing, given explicitly (no implicit lookup): --signing-config FILE and/or
 # --release-keystore/--release-key-alias/--release-bundle-task/--release-bundle-path/
 # --release-gradle-args VALUE. Stored as SIGN_<key>; a key given twice is an error.
@@ -565,7 +595,7 @@ for _ba_a in "$@"; do
   fi
 done
 # getopt errors go to a variable, not a temp file (stdout is discarded only here; the parse below keeps it).
-if ! _ba_err=$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"} 2>&1 >/dev/null); then
+if ! _ba_err=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"} 2>&1 >/dev/null); then
   if printf '%s\n' "$_ba_err" | grep -q 'requires an argument'; then
     _ba_optname=$(printf '%s\n' "$_ba_err" | sed -n "s/.*'\\(--[^']*\\)'.*/\\1/p; s/.*option requires an argument -- '\\([^']*\\)'.*/-\\1/p" | head -1)
     echo "ERROR: ${_ba_optname:-option} needs a value." >&2
@@ -575,7 +605,7 @@ if ! _ba_err=$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,r
   fi
   exit 1
 fi
-parsed=$(getopt -o +hstpT:c:K:A:B:P:G: -l help,standard,test,play,bundle,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"})
+parsed=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"})
 eval set -- "$parsed"
 _ba_need() {
   if [ -z "${2:-}" ]; then
@@ -601,6 +631,7 @@ while true; do
     -s|--standard) BUILD_STANDARD=true; FLAG_SEEN=true; shift ;;
     -t|--test) BUILD_TEST=true; FLAG_SEEN=true; shift ;;
     -p|--play|--bundle) BUILD_PLAY=true; FLAG_SEEN=true; shift ;;
+    -N|--new-version) FORCE_NEW_VERSION=true; shift ;;
     -T|--release-tag)
       _ba_need "$1" "${2:-}"
       if [ -n "$RELEASE_TAG" ]; then
@@ -608,6 +639,7 @@ while true; do
         exit 1
       fi
       RELEASE_TAG=$2
+      FORCE_NEW_VERSION=true  # the tag must be on the commit the versionName is described from
       shift 2 ;;
     --) shift; break ;;
     *) _ba_bad_option "$1" ;;
@@ -933,6 +965,7 @@ unstage_generated() {
 
 warn_tracked_generated
 
+COMMITTED_THIS_RUN=false  # set by the commit phase; the no-build check (4b) needs a commit of this run
 if [ "$#" -ge 1 ]; then
     MSG_ARG="$1"
     shift
@@ -979,11 +1012,16 @@ if [ "$#" -ge 1 ]; then
     STAGED_CHANGES=$(git diff --cached --name-only) || { echo "ERROR: git diff --cached failed." >&2; exit 1; }
     if [ -n "$STAGED_CHANGES" ]; then
         if [ -n "$COMMIT_MSG" ]; then
-            git commit -m "$COMMIT_MSG"
+            _ba_trailer=()
+            if [ "$FORCE_NEW_VERSION" = true ]; then
+                _ba_trailer=(--trailer "Version-Name: new")
+            fi
+            git commit -m "$COMMIT_MSG" ${_ba_trailer[@]+"${_ba_trailer[@]}"}
             if [ $? -ne 0 ]; then
                 echo "Error: Git commit failed."
                 exit 1
             fi
+            COMMITTED_THIS_RUN=true
         else
             echo "Error: Staged changes exist but no commit message provided."
             exit 1
@@ -1017,6 +1055,57 @@ if [ -n "$DIRTY_FILES" ]; then
     echo "Every modified file MUST be explicitly added to the build command."
     echo "Compile aborted to ensure accurate 'git describe' versioning."
     exit 1
+fi
+
+# 4b. No-build commit. When this run committed, builds no Play bundle and makes no release tag,
+# and every path changed since this branch's builds tag (the last commit all selected builds
+# succeeded on) is outside the build inputs (build-skip, next to this script, decides; anything
+# uncertain builds), the commit stands and Gradle does not run: the outputs of the builds tag
+# commit are still the build of this content. The builds tag stays where it is, so the next
+# commit is compared against the same last build. project.config: build_skip=off always builds;
+# build_skip_paths=GLOB... adds no-build paths ('**' spans directories).
+if [ "$FORCE_NEW_VERSION" = true ]; then
+  echo "build_app: FULL BUILD (new versionName: -N/--new-version or --release-tag)"
+fi
+if [ "$COMMITTED_THIS_RUN" = true ] && [ "$BUILD_PLAY" != true ] && [ -z "$RELEASE_TAG" ] && [ "$FORCE_NEW_VERSION" != true ]; then
+  _skip_mode=$(cfg build_skip)
+  case "$_skip_mode" in
+    ""|on) ;;
+    off) _skip_mode=off ;;
+    *) echo "ERROR: project.config build_skip='$_skip_mode' (use on or off)." >&2; exit 1 ;;
+  esac
+  _skip_tag=$(moving_tag_name builds) || exit 1
+  if [ "$_skip_mode" = off ]; then
+    echo "build_app: FULL BUILD (build_skip=off in project.config)"
+  elif ! git rev-parse -q --verify "refs/tags/$_skip_tag^{commit}" >/dev/null; then
+    echo "build_app: FULL BUILD (no '$_skip_tag' tag yet: no earlier successful build to compare with)"
+  elif ! git merge-base --is-ancestor "refs/tags/$_skip_tag" HEAD; then
+    echo "build_app: FULL BUILD ('$_skip_tag' is not an ancestor of HEAD)"
+  else
+    # build-skip is the kit's one build-input definition (it also reads build_skip_paths).
+    _skip_out=$(PYTHONDONTWRITEBYTECODE=1 "$_BA_DIR/build-skip" decide "refs/tags/$_skip_tag") || {
+      echo "ERROR: build-skip failed (see above); the commit stands, nothing was built." >&2
+      exit 1
+    }
+    case "$_skip_out" in
+      "SKIP "*)
+        echo "=================================================================="
+        echo "build_app: NO BUILD. Committed $(git rev-parse --short HEAD); Gradle not run."
+        echo "  Why: ${_skip_out#SKIP }"
+        echo "  '$_skip_tag' stays at $(git rev-parse --short "refs/tags/$_skip_tag"), the last build."
+        echo "  Force a build: project.config build_skip=off, or commit with a build input."
+        echo "=================================================================="
+        exit 0
+        ;;
+      "BUILD "*)
+        echo "build_app: FULL BUILD (${_skip_out#BUILD })"
+        ;;
+      *)
+        echo "ERROR: build-skip printed '$_skip_out' (expected SKIP or BUILD)." >&2
+        exit 1
+        ;;
+    esac
+  fi
 fi
 
 # 5. Build Phase
@@ -1055,6 +1144,7 @@ fi
 # On a failed run after the --play bump: say that the bump commit stays.
 # A release tag this run created is deleted on any failed exit. The commit stays.
 PLAY_BUMPED=false
+FDROID_RECIPES=""  # set by the Play preflight when fdroid/*.yml is tracked
 drop_release_tag() {
   local rc=$1
   if [ "$RELEASE_TAG_CREATED" = true ] && [ "$rc" -ne 0 ]; then
@@ -1108,22 +1198,8 @@ validate_release_tag() {
     echo "ERROR: tag '$RELEASE_TAG' already exists." >&2
     exit 1
   fi
-  if git rev-parse -q --verify "refs/tags/${branch}-start" >/dev/null; then
-    echo "ERROR: branch '$branch' has tag ${branch}-start, so versionName is that testing describe, not '$RELEASE_TAG'." >&2
-    echo "  Release tags are for a branch without a -start tag (e.g. master)." >&2
-    exit 1
-  fi
-  # Without --play the tag goes on HEAD itself; another annotated tag there would tie with it
-  # in git describe (same commit, often the same second), so versionName could be the old name.
-  if [ "$BUILD_PLAY" != true ]; then
-    local others
-    others=$(git for-each-ref --points-at HEAD --format='%(objecttype) %(refname:short)' refs/tags | awk '$1 == "tag" && $2 !~ /\+/ {print $2}') || exit 1
-    if [ -n "$others" ]; then
-      echo "ERROR: HEAD already has annotated tag(s): $(printf '%s ' $others)so git describe may not return '$RELEASE_TAG' as versionName." >&2
-      echo "  Commit something first, or use --play (the tag then goes on the new versionCode commit)." >&2
-      exit 1
-    fi
-  fi
+  # The tag always lands on a commit of this run (--release-tag implies -N: this run's commit or
+  # an empty one; with --play the versionCode commit), so no older tag can tie with it.
 }
 create_release_tag() {
   [ -n "$RELEASE_TAG" ] || return 0
@@ -1134,7 +1210,7 @@ create_release_tag() {
   RELEASE_TAG_CREATED=true
   trap play_bump_note EXIT
   local desc
-  desc=$(git describe --always --exclude '*+*') || exit 1
+  desc=$("$_BA_INFO" version-name) || exit 1
   if [ "$desc" != "$RELEASE_TAG" ]; then
     echo "ERROR: after tagging, git describe gives '$desc', not '$RELEASE_TAG'; versionName would be wrong." >&2
     exit 1
@@ -1145,6 +1221,17 @@ create_release_tag() {
 # Before the Play bump, so a refused name commits nothing and asks for no passwords.
 validate_release_tag
 
+# -N/--new-version (or --release-tag) with nothing committed this run: an empty commit carries the
+# trailer, so build-skip last-input (the versionName rule) starts at it in every clone.
+if [ "$FORCE_NEW_VERSION" = true ] && [ "$COMMITTED_THIS_RUN" != true ]; then
+    if ! git commit -q --allow-empty -m "${COMMIT_MSG:-New versionName (build_app --new-version)}" --trailer "Version-Name: new"; then
+        echo "ERROR: could not commit the new-versionName marker (build_app --new-version)." >&2
+        exit 1
+    fi
+    COMMITTED_THIS_RUN=true
+    echo "New versionName: committed $(git rev-parse --short HEAD) with trailer 'Version-Name: new'."
+fi
+
 # Play preflight on the committed HEAD: testing-version check and passwords, all before
 # any gradle work, so an unattended run never stops part-way waiting for input. The Play
 # versionCode query already ran as the invoker before re-exec (or runs here in single-user
@@ -1152,11 +1239,10 @@ validate_release_tag
 if [ "$BUILD_PLAY" = true ]; then
   # Runs as coder_user like every build. The upload keystore must be readable by coder_user
   # (how is the machine owner's choice; see keystore_access_report); what protects it is the password, which only the person at this terminal types.
-  # Same version string the gradle files compute for versionName: the BRANCH-start describe
-  # when that tag exists, otherwise 'git describe --always --exclude '*+*''. A Play
-  # versionCode is not versionName. A --release-tag, when given, is an annotated tag on
-  # the bump commit and is what that describe returns. Only the BRANCH-start case is a
-  # testing version.
+  # versionName is 'android-build-info version-name' (the gradle files run the same describe).
+  # A Play versionCode is not versionName. A --release-tag, when given, is an annotated tag on
+  # the bump commit and is what that describe returns. A branch with a BRANCH-start tag is a
+  # feature branch (setup_agent.sh made it), so a release from it is asked about.
   BRANCH=$(git rev-parse --abbrev-ref HEAD) || exit 1
   if [ ! -f app/versionCode.txt ]; then
     echo "ERROR: --play needs app/versionCode.txt (one integer; gradle reads versionCode from it)." >&2
@@ -1173,11 +1259,11 @@ if [ "$BUILD_PLAY" = true ]; then
   fi
   if git rev-parse -q --verify "refs/tags/${BRANCH}-start" >/dev/null; then
     echo "==================================================================" >&2
-    echo "WARNING: branch '$BRANCH' has tag ${BRANCH}-start, so its versionName is" >&2
-    echo "  '${BRANCH}-start-<n>-g<hash>': a TESTING version, not a release." >&2
+    echo "WARNING: branch '$BRANCH' has tag ${BRANCH}-start: it is a feature branch," >&2
+    echo "  a TESTING version, not a release branch." >&2
     echo "  Release builds come from a branch without a -start tag (e.g. master)." >&2
     echo "==================================================================" >&2
-    read -r -p "Build a release bundle from this testing version anyway? [y/N] " ANSWER
+    read -r -p "Build a release bundle from this feature branch anyway? [y/N] " ANSWER
     case "$ANSWER" in
       y|Y|yes|YES) ;;
       *) echo "Aborted: testing version (nothing built or committed)." >&2; exit 1 ;;
@@ -1301,11 +1387,7 @@ fi
 create_release_tag
 
 if [ "$BUILD_PLAY" = true ]; then
-  if git rev-parse -q --verify "refs/tags/${BRANCH}-start" >/dev/null; then
-    VERSION_DESC=$(git describe --tags --match "${BRANCH}-start") || exit 1
-  else
-    VERSION_DESC=$(git describe --always --exclude '*+*') || exit 1
-  fi
+  VERSION_DESC=$("$_BA_INFO" version-name) || exit 1
   if [ "$PLAY_BUMPED" = true ]; then
     echo "versionCode base $OLD_VERSION_CODE -> $NEW_VERSION_CODE (Play $PLAY_VERSION_CODE), committed $(git rev-parse --short HEAD); every build comes from it (versionName $VERSION_DESC)"
   else
@@ -1330,6 +1412,19 @@ if [ "$BUILD_PLAY" = true ]; then
   fi
   PLAY_RELEASE_NAME="${BASH_REMATCH[1]}"
   echo "Play release name: $PLAY_RELEASE_NAME (${#PLAY_RELEASE_NAME} characters)"
+  # F-Droid recipe (header, step 9): its changelog text, before any gradle work so a missing
+  # notes base stops here (the bump stays), not after the builds.
+  FDROID_RECIPES=$("$_BA_INFO" fdroid list) || exit 1
+  if [ -n "$FDROID_RECIPES" ]; then
+    FDROID_NOTES=$("$_BA_DIR/play-publish" --draft-notes --rev "$BUILT_COMMIT") || {
+      echo "ERROR: play-publish --draft-notes failed (see above); the F-Droid changelog needs it. Nothing built." >&2
+      exit 1
+    }
+    if [ -z "$FDROID_NOTES" ]; then
+      FDROID_NOTES="Release $VERSION_DESC."
+    fi
+    echo "F-Droid recipe(s) to update after the builds: $(printf '%s ' $FDROID_RECIPES)"
+  fi
 fi
 
 # Homes under this worktree. orch_root is read/seed only (keystore copy).
@@ -1677,16 +1772,35 @@ if [ "$BUILD_PLAY" = true ]; then
   build_play
 fi
 
+# F-Droid recipe (header, step 9): the build commit is the release revision; the recipe
+# commit follows it and changes nothing but recipe paths.
+if [ "$BUILD_PLAY" = true ] && [ -n "$FDROID_RECIPES" ]; then
+  _fd_paths=$(printf '%s\n' "$FDROID_NOTES" | "$_BA_INFO" fdroid update "$BUILT_COMMIT" "$NEW_VERSION_CODE") || {
+    echo "ERROR: the F-Droid recipe update failed (see above); the builds are done, the builds tag did not move." >&2
+    exit 1
+  }
+  if [ -n "$_fd_paths" ]; then
+    mapfile -t _fd_arr <<< "$_fd_paths"
+    git add -- "${_fd_arr[@]}" || exit 1
+    git commit -q --only -m "F-Droid recipe for versionCode base $NEW_VERSION_CODE (play build)" -- "${_fd_arr[@]}" || {
+      echo "ERROR: could not commit the F-Droid recipe update: ${_fd_arr[*]}" >&2
+      exit 1
+    }
+    echo "F-Droid recipe committed $(git rev-parse --short HEAD): names $(git rev-parse --short "$BUILT_COMMIT") ($VERSION_DESC), versionCode base $NEW_VERSION_CODE; ${_fd_arr[*]}"
+  else
+    echo "F-Droid recipe already names $(git rev-parse --short "$BUILT_COMMIT") ($VERSION_DESC); nothing to commit."
+  fi
+  "$_BA_INFO" fdroid check-release "$BUILT_COMMIT" "$NEW_VERSION_CODE" || exit 1
+  PLAY_SUMMARY="$PLAY_SUMMARY
+  F-Droid:     recipe at $(git rev-parse --short HEAD) names $(git rev-parse --short "$BUILT_COMMIT")"
+fi
+
 CURRENT_BRANCH=$(require_named_branch "the builds tag (builds / <branch>/builds)") || exit 1
 TAG_NAME=$(moving_tag_name builds) || exit 1
 echo "All selected builds succeeded:$SELECTED. Updating '$TAG_NAME' tag."
 git tag -f "$TAG_NAME"
-# Same version string as the gradle versionName: BRANCH-start tag when it exists, else 'git describe --always --exclude '*+*''.
-if git rev-parse -q --verify "refs/tags/${CURRENT_BRANCH}-start" >/dev/null; then
-  git describe --tags --match "${CURRENT_BRANCH}-start"
-else
-  git describe --always --exclude '*+*'
-fi
+# The versionName of the commit the builds came from (android-build-info version-name, the gradle rule).
+"$_BA_INFO" version-name "${BUILT_COMMIT:-HEAD}"
 if [ -n "$PLAY_SUMMARY" ]; then
   echo "=================================================================="
   echo "$PLAY_SUMMARY"

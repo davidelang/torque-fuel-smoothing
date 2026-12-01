@@ -20,8 +20,8 @@
 #
 #     -t, --test   Install the test build ('- **Test build:**' in project-facts.md) instead of the
 #                  standard build. Its app id is read from the APKs (e.g. a .test suffix).
-#                  Refused when the test build is missing, not from HEAD, from an earlier commit
-#                  than the standard build, or (a test build type) has the standard app's id.
+#                  Refused when the test build is missing, not from HEAD (HEAD may be the F-Droid
+#                  recipe commit right after it), from an earlier commit than the standard build, or (a test build type) has the standard app's id.
 #     -c, --clean  Uninstall the APKs' own app id before install (UNINSTALL_FIRST=1). That
 #                  removes that app's data; no other package is touched. An app that is not
 #                  installed is reported and skipped; a failed uninstall stops that device.
@@ -31,7 +31,8 @@
 #     -l, --launch Start the app's launcher activity after a successful install.
 #     -p, --play   Upload the Play bundle the last ./build_app --play recorded and release it to
 #                  Internal testing and alpha (closed testing) in one commit, sent for review.
-#                  Refused when the bundle is missing, not from HEAD, changed since the build,
+#                  Refused when the bundle is missing, not from HEAD (or the F-Droid recipe commit
+#                  right after it), not the commit an F-Droid recipe names, changed since the build,
 #                  its versionCode is already on Play or not above Play's highest, or it does not
 #                  end in 0 (versionCode policy: app/versionCode.txt is the base; store code =
 #                  base*10 + digit, 0 Play AAB, 1 armeabi-v7a, 2 arm64-v8a, 3 x86_64, 4-9
@@ -812,5 +813,5 @@ if [ "$mode" = test ]; then TAG_BASE="deployed-test"; fi
 TAG_NAME=$(moving_tag_name "$TAG_BASE") || exit 1
 echo "Install successful ($PKG $VERSION_NAME). Updating '$TAG_NAME' tag."
 git tag -f "$TAG_NAME"
-git describe --tags --always
+"$_DEPLOY_HERE/android-build-info" version-name || exit 1
 exit 0
