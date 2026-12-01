@@ -19,9 +19,9 @@ one release commit by hash, which the rewrite replaces. --fdroid points it at th
   - else nothing changes and it lists the candidates (same versionCode base): pick the commit whose
     content is the release, tell David, and run --fdroid-commit REV.
 The new commit "Point the F-Droid recipe at <sha> (<versionName>)" carries the recipe and one log
-entry; HEAD before it is what it may name (a commit cannot name itself). --check fails while a recipe
-names a commit off this branch or a versionName that commit does not build. A recipe that points off
-the branch is this fixable step, never a reason to abandon the PR.
+entry; HEAD before it is what it may name (a commit cannot name itself). --check prints a NOTE (not a failure) while a
+recipe names a commit off this branch or a versionName that commit does not build. A stale recipe is
+never a reason to abandon the PR or block a merge: the next ./build_app --play regenerates it.
 
 Kinds of paths:
   log    paths with merge=ve-englog in .gitattributes (ENGINEERING_LOG.md). Append-only: never written
@@ -507,7 +507,8 @@ def check(c):
         print("NOTE: %s also changed on %s since the fork: confirm by hand that HEAD keeps both changes" % (p, c.target))
     problem = fdroid_check_problem()
     if problem:
-        bad.append("F-Droid recipe (fixable: ./orch/prepare-pr-rewrite --fdroid %s, then --check again): %s" % (c.target, problem))
+        print("NOTE F-DROID (not blocking: the next ./build_app --play regenerates the recipe; "
+              "./orch/prepare-pr-rewrite --fdroid %s fixes it now): %s" % (c.target, problem))
     print("LOG %s; INFRA %d path(s) checked" % (" ".join(c.logs), len(c.infra)))
     if bad:
         die("check failed:\n  " + "\n  ".join(bad))

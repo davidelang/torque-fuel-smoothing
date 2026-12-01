@@ -96,10 +96,11 @@ any Play call. A cut exact tag (no hash) cannot be resolved back to a commit.
                lines to the 500-character limit. No Play call. build_app --play writes them as
                the F-Droid changelog of a new release.
 
-F-Droid (projects with fdroid/*.yml): the bundle's build commit may be HEAD's parent when HEAD
-is the recipe commit build_app --play made (android-build-info same-build), and every recipe
-must name that build commit with the bundle's versionCode base (android-build-info fdroid
-check-release); otherwise nothing is uploaded.
+F-Droid (projects with fdroid/*.yml): the bundle's build commit may be an ancestor of HEAD
+when every commit after it is a no-build commit (docs, TODO, the recipe commit build_app
+--play made; android-build-info same-build / build-skip), and every recipe must name that
+build commit with the bundle's versionCode base (android-build-info fdroid check-release);
+otherwise nothing is uploaded.
 """
 import argparse, base64, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 
@@ -716,15 +717,20 @@ def main():
     head = git_commit("HEAD")
     if not head:
         die("HEAD is not a commit")
-    # HEAD is the build commit, or the F-Droid recipe commit build_app --play made right after it.
+    # HEAD is the build commit, or a no-build descendant (recipe, docs, TODO; same-build).
     info = os.path.join(os.path.dirname(os.path.abspath(__file__)), "android-build-info")
     if build_commit != head and subprocess.run([info, "same-build", build_commit]).returncode:
-        die("--build-commit %s is not HEAD %s (play.json stamp out of date?)" % (build_commit[:12], head[:12]))
+        die("--build-commit %s is not HEAD %s's same build (a build input changed since it; run ./build_app --play)"
+            % (build_commit[:12], head[:12]))
     if subprocess.run([info, "fdroid", "check-release", build_commit, str(vc // 10)]).returncode:
         die("the F-Droid recipe does not match this bundle (see above); nothing uploaded")
     release_name = format_release_name(vc, vname)
     print("Bundle: %s  versionCode %d  versionName %s" % (pkg, vc, vname))
-    print("Release name will be: %s (stamped build %s)" % (release_name, build_commit[:12]))
+    if build_commit == head:
+        print("Release name will be: %s (built from %s)" % (release_name, build_commit[:12]))
+    else:
+        print("Release name will be: %s (built from %s; HEAD %s changes only no-build paths since that build)"
+              % (release_name, build_commit[:12], head[:12]))
     if release_name != "%d (%s)" % (vc, vname.strip()):
         print("Release name shortened to %d characters (Play limit: under 50); only the branch/tag "
               "part of versionName %s was cut" % (len(release_name), vname.strip()))

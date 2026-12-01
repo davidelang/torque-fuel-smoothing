@@ -13,15 +13,17 @@ This is the law for every agent and tool. Your role card comes from the launcher
 - A missing path, a path outside this checkout (the sandbox counts as inside), or a plan file outside this repo is a question. Wait for the answer.
 - Every commit is authored by David. Never infer a role or ownership from a commit author.
 - A denial on a path your role may not write is the rules working: do your role's job instead (a planner writes the change into a plan). Only when a path your role should write is blocked: stop and report the command, the error, the path, and the user. Never work around a denial.
+- If a command a rule or skill tells you to run fails, stop and report `STATUS: BLOCKED` with the command, the error, and the path. Never edit, copy, patch, or sed it, and never run a modified version.
 
 ## Commits, tags, deploy
 - A change is not complete until it is committed via this checkout's `project-facts.md` **Commit** path (normally commit before building, or commit the changes directly when **Build** is `none`). Do not stop with uncommitted changes and call the work done.
-- Build and commit only with the **Build** and **Commit** lines of this checkout's `project-facts.md` `## Build and commit` (Android apps: `./build_app --standard --test`, e.g. `./build_app --standard --test @msg.txt files...`; never `--play`, which needs David at a terminal; others: their own, e.g. `./commit-build`). The Commit line is the only commit path, authored as David Lang <david@lang.hm>. `none` or a missing line stops: `STATUS: BLOCKED no build/commit path in project-facts.md`. Do not `git add`, `git commit`, `git reset`, or `git push`. A command on the Commit line is how that checkout commits. Do not push. Do not `git reset`.
+- Build and commit only with the **Build** and **Commit** lines of this checkout's `project-facts.md` `## Build and commit` (Android apps: `./build_app --standard --test --unit-test`, e.g. `./build_app --standard --test --unit-test @msg.txt files...`; never `--play`, which needs David at a terminal; others: their own, e.g. `./commit-build`). The Commit line is the only commit path, authored as David Lang <david@lang.hm>. `none` or a missing line stops: `STATUS: BLOCKED no build/commit path in project-facts.md`. Do not `git add`, `git commit`, `git reset`, or `git push`. A command on the Commit line is how that checkout commits. Do not push. Do not `git reset`.
 - Tags are `<branch>/builds|deployed|works`; on `master` they are unprefixed. `backup-<branch>` comes only from `./orch/prepare-pr-rewrite`; never move or delete it. Agents do not deploy and do not move `works`.
 - Run helpers as `./helper` from your checkout. No `cd … && ./helper`.
 
 ## Merge
 - A stale or open TODO is never by itself a reason to refuse or block a merge. The PR and merge steps review items the branch touched or made stale and update them (tick done with a note, reword, or remove). Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
+- A stale F-Droid recipe (`fdroid/*.yml` whose versionName or commit does not match what that commit builds) is a non-blocking note: the next `./build_app --play` regenerates it, so it is never a reason to refuse or block a merge. Mention it in the review or PR doc; fix it only when that is cheap (`./orch/prepare-pr-rewrite --fdroid`).
 
 ## Retry
 - A typo-class red build (typo, missing import, syntax) is fixed in place and does not count.

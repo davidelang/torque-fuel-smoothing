@@ -62,11 +62,18 @@ git config filter.json-pretty.required true
 git config merge.ve-special-refuse.name "VE special-file keep-ours (deprecated alias)"
 git config merge.ve-special-refuse.driver "./git-merge-drivers/ve-special-refuse %O %A %B %L %P"
 
-chmod +x "$ROOT/git-merge-drivers/ve-englog" \
+# Only a file that is not executable yet is chmod'ed. chmod needs the file's owner even
+# when the mode would not change, and the agent users are not the owner (deploy writes as
+# the primary user). A needed chmod that fails still fails this script.
+for f in "$ROOT/git-merge-drivers/ve-englog" \
          "$ROOT/git-merge-drivers/ve-special-ours" \
          "$ROOT/git-merge-drivers/ve-special-refuse" \
          "$ROOT/git-merge-drivers/ve-versioncode" \
-         "$ROOT/orch/install-merge-drivers.sh" "$ROOT/orch/merge-branch-into-master.sh"
+         "$ROOT/orch/install-merge-drivers.sh" "$ROOT/orch/merge-branch-into-master.sh"; do
+  if [ ! -x "$f" ]; then
+    chmod +x "$f"
+  fi
+done
 
 COMMON_DIR=$(git rev-parse --git-common-dir)
 echo "install-merge-drivers: configured for $COMMON_DIR"

@@ -22,7 +22,7 @@ fi
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null || pwd)
 cd "$ROOT" || exit 1
 
-APPEND="$ROOT/append-to-engineering-log"
+APPEND="$ROOT/orch/append-to-engineering-log"
 if [ ! -x "$APPEND" ]; then
   echo "ve-englog: ERROR: $APPEND not executable" >&2
   exit 1

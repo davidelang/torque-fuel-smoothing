@@ -12,8 +12,8 @@ This is shared knowledge for every agent working on the project: a map of what i
 - **Build type:** android-gradle | ios-hybrid | makefile | command | none
 - **Standard build:** debug
 - **Test build:** qa | instrumentation:<variant> | none
-- **Unit tests:** testDebugUnitTest (android-gradle, optional; default `test`; build_app runs them first on every build)
-- Build: `./build_app --standard` (add `--test` unless Test build is none; never `--play`).
+- **Unit tests:** testDebugUnitTest (android-gradle, optional; when present, those tasks; else one default variant). build_app runs them only with `--unit-test`, once, not per ABI.
+- Build: `./build_app --standard --unit-test` (add `--test` unless Test build is none; never `--play`).
 
 ## Testing
 Project-wide capabilities: unit=<yes/no cmd> emulator=<yes/no> device=<yes/no> vehicle-only=<list>.

@@ -46,9 +46,10 @@ summary in chat. Do not post remotes.
 
 F-Droid recipe (`fdroid/*.yml`): check it with `./android-build-info fdroid check
 <branch>`. A recipe naming a commit off the branch, or a versionName that commit
-does not build, is a finding with a fix (`./orch/prepare-pr-rewrite --fdroid`,
-prepare-local-pr step e2), never a "do not merge" dead end. Ordinary commits do
-not touch the recipe; `./build_app --play` rewrites it for each new release.
+does not build, is a non-blocking note (optional fix: `./orch/prepare-pr-rewrite --fdroid`,
+prepare-local-pr step e2), never a "do not merge" verdict or a reason to refuse a merge.
+Ordinary commits do not touch the recipe; the next `./build_app --play` rewrites it
+for each new release.
 
 TODO.md: review items the branch touched or made stale. A stale or open TODO is a finding to update (tick done with a note, reword, or remove) as part of PR or merge work, never a "do not merge" verdict. Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
 

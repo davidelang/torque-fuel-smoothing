@@ -4,17 +4,20 @@
 # Authoritative copy: orchestration-example/build-examples/android-gradle/build_app
 #
 # Usage:
-#   ./build_app [-s|--standard] [-t|--test] [-p|--play|--bundle] [-T|--release-tag NAME]
+#   ./build_app [-s|--standard] [-t|--test] [-u|--unit-test] [-p|--play|--bundle] [-T|--release-tag NAME]
 #               [-c|--signing-config FILE] [-K|--release-keystore V] [-A|--release-key-alias V]
 #               [-B|--release-bundle-task V] [-P|--release-bundle-path V] [-G|--release-gradle-args V]
 #               ["Commit Message" | "@msg_file.txt"] [file1 file2 ...] [-- gradle-flag ...]
 #
 #   Build selection (flags first, any order, combinable). No flag = standard, test (unless the
-#   app declares none) and, with a project.config, play. -T/--release-tag does not change that.
+#   app declares none) and, with a project.config, play. Unit tests are not in that default;
+#   pass -u/--unit-test to run them. -T/--release-tag does not change that.
 #     -s, --standard    the app's standard build   ('- **Standard build:**' in project-facts.md)
 #     -t, --test        the app's test build       ('- **Test build:**': a build type such as qa,
 #                       a side-by-side app, and/or instrumentation:<variant> = that variant's app
-#                       plus its androidTest APK)
+#                       plus its androidTest APK). This is not the JVM unit tests.
+#     -u, --unit-test   JVM unit tests, once, on one variant (never once per ABI). Not implied
+#                       by --test, --standard, --play, or the no-flag default. See step 7.
 #     -p, --play, --bundle
 #                       signed Play AAB   (release_* keys); needs a terminal for the passwords
 #     -T, --release-tag NAME
@@ -33,7 +36,9 @@
 #   one line each (strict: missing, duplicate or malformed lines stop the build):
 #     - **Standard build:** debug
 #     - **Test build:** qa | instrumentation:x86_64Debug | none | a comma-separated list
-#     - **Unit tests:** testDebugUnitTest   (optional; default 'test'; a comma-separated list)
+#     - **Unit tests:** testDebugUnitTest   (optional; when present, the exact tasks. Otherwise
+#                       project.config unit_test_task=, else one default variant; run only with
+#                       --unit-test)
 #   Which APKs came out is read from Gradle's output-metadata.json and recorded, with the commit
 #   and sha256, in app/build/outputs/build_app/<standard|test>.json for ./deploy
 #   (android-build-info, next to this script, does the parsing and recording).
@@ -90,13 +95,20 @@
 #        already exists, is 'builds' or '*/builds', is 'play' or '*/play', ends in '-start', contains '+',
 #        or, without --play, when HEAD already has another annotated tag (describe could pick it).
 #        A failed run deletes the tag this run created. There is no prompt.
-#     7. Unit tests, on every run (also --play alone), before any packaging: one gradle call of
-#        the '- **Unit tests:**' tasks with --continue, so every test task runs. Any failure
-#        lists every failing test with its message (also in app/build/outputs/build_app/
-#        unit-tests.txt) and stops: no APK, no bundle, no deploy record, builds tag unchanged.
-#        A bump commit and the commit phase's commit stay; a release tag is deleted.
+#     7. Unit tests, only when -u/--unit-test is selected (never implied by --standard, --test,
+#        --play, or the no-flag default). Once, on one variant (never once per ABI), before any
+#        packaging: one gradle call of the chosen task(s) with --continue. The task comes from
+#        '- **Unit tests:**' if present, else project.config unit_test_task=, else one default
+#        (the preferred ABI flavor, x86_64 first, of a declared qa/test build type if any,
+#        else the standard debug type; or 'test' when there is no Android plugin). The run
+#        prints the task and why. Gradle's
+#        up-to-date check skips unchanged tests; a no-build commit (step 3) skips Gradle
+#        entirely, including tests. Any failure lists every failing test with its message
+#        (also in app/build/outputs/build_app/unit-tests.txt) and stops: no APK, no bundle, no
+#        deploy record, builds tag unchanged. A bump commit and the commit phase's commit stay;
+#        a release tag is deleted.
 #     8. Builds in sequence: standard, test, play. The first failure stops everything. They
-#        use the same Gradle daemon as the unit tests, so nothing is compiled twice.
+#        use the same Gradle daemon as the unit tests (when those ran), so nothing is compiled twice.
 #     9. Play only, F-Droid recipe (fdroid/*.yml tracked; none: skipped): after every selected
 #        build succeeded, 'android-build-info fdroid update' points each recipe at the build
 #        commit (versionCode base*10 + each entry's flavor digit, versionName, commit,
@@ -160,20 +172,24 @@ check_bundle_path() {  # release_bundle_path must be relative and inside the wor
 }
 
 # Help before re-exec, JDK lookup, or any build. A failure here is left for the parser below.
-USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-p] [-N] [-T NAME] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
+USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-u] [-p] [-N] [-T NAME] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
+_BA_GETOPT_O='+hstupNT:c:K:A:B:P:G:'
+_BA_GETOPT_L='help,standard,test,unit-test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:'
 _ba_usage() {
   cat <<EOF
 $USAGE_LINE
 
-The only way to build: commit the named FILEs with MESSAGE, check the tree is clean,
-run the unit tests (a failure stops before any packaging), then build from that one
-commit and move the builds tag. No build flag selects standard, test (unless none)
-and, with a project.config, play.
+The only way to build: commit the named FILEs with MESSAGE, check the tree is
+clean, then build the selected packaging tasks from that one commit and move
+the builds tag. Unit tests run only with -u/--unit-test, once, on one variant,
+before any packaging (a failure stops before packaging). No build flag selects
+standard, test (unless none) and, with a project.config, play; not unit tests.
 
 options:
   -h, --help                   show this help message and exit
   -s, --standard               the app's standard build
-  -t, --test                   the app's test build
+  -t, --test                   the app's test build (qa / instrumentation APKs; not unit tests)
+  -u, --unit-test              JVM unit tests once, on one variant (not per ABI; not implied by --test)
   -p, --play, --bundle         signed Play AAB (versionCode base from Play, Play code base*10; needs a terminal for the passwords)
   -N, --new-version            new versionName and a real build although only no-build paths
                                (docs, TODO, logs, recipe) changed: this run's commit, or an
@@ -203,14 +219,14 @@ _ba_help_if_asked() {
     [ "$a" = "--" ] && break
     pre+=("$a")
   done
-  if ! err=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>&1 >/dev/null); then
+  if ! err=$(getopt -o "$_BA_GETOPT_O" -l "$_BA_GETOPT_L" -- ${pre[@]+"${pre[@]}"} 2>&1 >/dev/null); then
     if printf '%s\n' "$err" | grep -q 'requires an argument'; then
       return 0
     fi
     bad=$(printf '%s\n' "$err" | sed -n "s/.*'\\([^']*\\)'.*/\\1/p" | head -1)
     _ba_bad_option "${bad:-?}"
   fi
-  parsed="$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"})"
+  parsed="$(getopt -o "$_BA_GETOPT_O" -l "$_BA_GETOPT_L" -- ${pre[@]+"${pre[@]}"})"
   eval set -- "$parsed"
   while true; do
     case "$1" in
@@ -285,17 +301,19 @@ moving_tag_name() {
 # options do not count as build-selection flags.
 _ba_play_will_run() {
   local parsed a pre=() flag_seen=0 play=0
+  local o="${_BA_GETOPT_O:-+hstupNT:c:K:A:B:P:G:}"
+  local l="${_BA_GETOPT_L:-help,standard,test,unit-test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:}"
   for a in "$@"; do
     [ "$a" = "--" ] && break
     pre+=("$a")
   done
-  if ! parsed=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${pre[@]+"${pre[@]}"} 2>/dev/null); then
+  if ! parsed=$(getopt -o "$o" -l "$l" -- ${pre[@]+"${pre[@]}"} 2>/dev/null); then
     return 1
   fi
   eval set -- "$parsed"
   while true; do
     case "$1" in
-      -s|--standard|-t|--test) flag_seen=1; shift ;;
+      -s|--standard|-t|--test|-u|--unit-test) flag_seen=1; shift ;;
       -p|--play|--bundle) play=1; flag_seen=1; shift ;;
       -h|--help) return 1 ;;
       -T|--release-tag|-c|--signing-config|-K|--release-keystore|-A|--release-key-alias|-B|--release-bundle-task|-P|--release-bundle-path|-G|--release-gradle-args) shift 2 ;;
@@ -533,6 +551,7 @@ echo "Gradle JDK: $JAVA_HOME ($JDK_VERSION)"
 BUILD_STANDARD=false
 BUILD_TEST=false
 BUILD_PLAY=false
+BUILD_UNIT=false
 FLAG_SEEN=false
 RELEASE_TAG=""
 RELEASE_TAG_CREATED=false
@@ -595,7 +614,7 @@ for _ba_a in "$@"; do
   fi
 done
 # getopt errors go to a variable, not a temp file (stdout is discarded only here; the parse below keeps it).
-if ! _ba_err=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"} 2>&1 >/dev/null); then
+if ! _ba_err=$(getopt -o "$_BA_GETOPT_O" -l "$_BA_GETOPT_L" -- ${_ba_opt[@]+"${_ba_opt[@]}"} 2>&1 >/dev/null); then
   if printf '%s\n' "$_ba_err" | grep -q 'requires an argument'; then
     _ba_optname=$(printf '%s\n' "$_ba_err" | sed -n "s/.*'\\(--[^']*\\)'.*/\\1/p; s/.*option requires an argument -- '\\([^']*\\)'.*/-\\1/p" | head -1)
     echo "ERROR: ${_ba_optname:-option} needs a value." >&2
@@ -605,7 +624,7 @@ if ! _ba_err=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,
   fi
   exit 1
 fi
-parsed=$(getopt -o +hstpNT:c:K:A:B:P:G: -l help,standard,test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args: -- ${_ba_opt[@]+"${_ba_opt[@]}"})
+parsed=$(getopt -o "$_BA_GETOPT_O" -l "$_BA_GETOPT_L" -- ${_ba_opt[@]+"${_ba_opt[@]}"})
 eval set -- "$parsed"
 _ba_need() {
   if [ -z "${2:-}" ]; then
@@ -630,6 +649,7 @@ while true; do
       _ba_need "$1" "${2:-}"; SIGN_SOURCE="$SIGN_SOURCE $1"; sign_set release_gradle_args "$2" "$1"; shift 2 ;;
     -s|--standard) BUILD_STANDARD=true; FLAG_SEEN=true; shift ;;
     -t|--test) BUILD_TEST=true; FLAG_SEEN=true; shift ;;
+    -u|--unit-test) BUILD_UNIT=true; FLAG_SEEN=true; shift ;;
     -p|--play|--bundle) BUILD_PLAY=true; FLAG_SEEN=true; shift ;;
     -N|--new-version) FORCE_NEW_VERSION=true; shift ;;
     -T|--release-tag)
@@ -683,6 +703,7 @@ fi
 SELECTED=""
 [ "$BUILD_STANDARD" = true ] && SELECTED="$SELECTED standard"
 [ "$BUILD_TEST" = true ] && SELECTED="$SELECTED test"
+[ "$BUILD_UNIT" = true ] && SELECTED="$SELECTED unit"
 [ "$BUILD_PLAY" = true ] && SELECTED="$SELECTED play"
 echo "Selected builds:$SELECTED"
 
@@ -749,8 +770,24 @@ keystore_access_report() {
 }
 
 # Resolve every selected build's config before the commit, so a bad config commits nothing.
-# The unit tests run on every run, whatever is selected.
-read -r -a UNIT_TASKS <<< "$("$_BA_INFO" tasks unit)" || exit 1
+UNIT_TASKS=()
+UNIT_WHY=""
+if [ "$BUILD_UNIT" = true ]; then
+  _ba_kinds=()
+  [ "$BUILD_STANDARD" = true ] && _ba_kinds+=(standard)
+  [ "$BUILD_TEST" = true ] && _ba_kinds+=(test)
+  [ "$BUILD_PLAY" = true ] && _ba_kinds+=(play)
+  _ba_uc=$("$_BA_INFO" unit-choice ${_ba_kinds[@]+"${_ba_kinds[@]}"}) || exit 1
+  UNIT_TASKS=()
+  read -r -a UNIT_TASKS <<< "$(printf '%s
+' "$_ba_uc" | sed -n '1p')"
+  UNIT_WHY=$(printf '%s
+' "$_ba_uc" | sed -n '2,$p')
+  if [ ${#UNIT_TASKS[@]} -eq 0 ]; then
+    echo "ERROR: unit-choice returned no unit-test task." >&2
+    exit 1
+  fi
+fi
 if [ "$BUILD_STANDARD" = true ]; then
   read -r -a STD_TASKS <<< "$("$_BA_INFO" tasks standard)" || exit 1
 fi
@@ -765,7 +802,7 @@ if [ "$BUILD_PLAY" = true ]; then
       echo "ERROR: the Play build is selected but stdin is not a terminal," >&2
     fi
     echo "  and it must prompt for the upload keystore passwords." >&2
-    echo "  Unattended or agent runs: select builds explicitly, e.g. ./build_app --standard --test ..." >&2
+    echo "  Unattended or agent runs: select builds explicitly, e.g. ./build_app --standard --test --unit-test ..." >&2
     exit 1
   fi
   RELEASE_KEYSTORE=$(play_key release_keystore)
@@ -1555,11 +1592,19 @@ trap stop_gradle_daemon EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Kotlin compiles inside the Gradle daemon (in-process: no Kotlin daemon writing under
+# ~/.local/share/kotlin). Plain in-process Kotlin has no incremental compilation: every compile
+# task rebuilt every class (and its caches under app/build/kotlin stayed empty), so any change
+# that touched BuildConfig recompiled the whole app once per variant. runViaBuildToolsApi runs
+# that in-process compiler through Kotlin's Build Tools API, which does compile incrementally
+# (VE: 175 of 1371 classes instead of all; a docs-only build 2m05s instead of 5m11s). A Kotlin
+# plugin without it ignores the property.
 GRADLE_BASE=( ./gradlew --daemon "${DAEMON_PROPS[@]}" --no-configuration-cache
   --init-script "$GRADLE_USER_HOME/test-tmpdir.init.gradle"
   -Pandroid.aapt2FromMavenOverride="$_AAPT2"
   -Pkotlin.compiler.execution.strategy=in-process
-  -Dkotlin.compiler.execution.strategy=in-process )
+  -Dkotlin.compiler.execution.strategy=in-process
+  -Pkotlin.compiler.runViaBuildToolsApi=true )
 
 # Post-build permission repair for this worktree only (not orch caches). Runs after every
 # gradle invocation, successful or not, on what the build produces and nothing else:
@@ -1625,6 +1670,7 @@ publish_deliverables() {
 run_unit_tests() {
   local ret unit_dir="$BUILD_APP_TMP/unit-tests"
   echo "=== unit tests: ${UNIT_TASKS[*]} (before any packaging) ==="
+  echo "  Why: $UNIT_WHY"
   rm -f app/build/outputs/build_app/unit-tests.txt || exit 1
   mkdir "$unit_dir" || exit 1
   (umask "$BUILD_UMASK"; export BUILD_APP_UNIT_DIR="$unit_dir"
@@ -1759,9 +1805,14 @@ os.execvp(sys.argv[1], sys.argv[1:])
   echo "=== play build OK ==="
 }
 
-# Unit tests first, then the builds in a fixed sequence; any failure exits before the tag moves.
+# Unit tests first (only when --unit-test was selected), then the builds in a fixed sequence;
+# any failure exits before the tag moves.
 PLAY_SUMMARY=""
-run_unit_tests
+if [ "$BUILD_UNIT" = true ]; then
+  run_unit_tests
+else
+  echo "Unit tests not selected (pass --unit-test to run them once, on one variant)."
+fi
 if [ "$BUILD_STANDARD" = true ]; then
   build_apks standard "${STD_TASKS[@]}"
 fi

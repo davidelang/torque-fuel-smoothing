@@ -12,12 +12,13 @@
 #     two branches. The fast-forward path and a one-sided edit do not run the
 #     merge driver, so versioncode_take_max enforces it after every successful path.
 #
-# Leaves merge UNCOMMITTED. Master finishes special files, then ./build_app --standard --test.
+# Leaves merge UNCOMMITTED. Master finishes special files, then ./build_app --standard --test --unit-test.
 #
 # Paths (in order):
 #   1) Fast-forward: merge-base(HEAD,branch)==HEAD → index-first from branch tip (no git merge)
-#   2) git merge --no-ff --no-commit (skip-worktree eng-log; no englog index=worktree poison)
-#   3) Fallback: merge-tree + read-tree (index-first)
+#   2) git merge --no-ff --no-commit
+#   3) Fallback: merge-tree + read-tree (index-first). merge-tree stderr (merge-driver
+#      messages) goes to a file in project.config sandbox_dir; the tree id is stdout's first line.
 #
 # Failures always return non-zero. Do not trust a quiet exit without checking staged paths.
 
@@ -90,8 +91,19 @@ content_path() {
 }
 ENG_REL=$(content_path ENGINEERING_LOG.md)
 TODO_REL=$(content_path TODO.md)
-pre_todo=$(git rev-parse "HEAD:${TODO_REL}" 2>/dev/null || git rev-parse ":${TODO_REL}" 2>/dev/null || echo "")
-pre_facts=$(git rev-parse HEAD:project-facts.md 2>/dev/null || echo "")
+# master_blob PATH: the blob id on HEAD, else in the index; nothing when master has no such file.
+# (-q --verify: plain rev-parse echoes a missing name on stdout, which looked like a blob id.)
+master_blob() {
+  if git rev-parse -q --verify "HEAD:$1"; then
+    return 0
+  fi
+  if git rev-parse -q --verify ":$1"; then
+    return 0
+  fi
+  return 0
+}
+pre_todo=$(master_blob "$TODO_REL")
+pre_facts=$(master_blob project-facts.md)
 
 # Paths that change on the branch vs pre_head (for post-merge guard)
 branch_delta_paths() {
@@ -110,8 +122,13 @@ restore_special() {
 
 verify_index_blob() {
   local f="$1" expected="$2"
-  local actual
-  actual=$(git rev-parse ":$f" 2>/dev/null || echo "")
+  local actual=""
+  if [ -z "$expected" ]; then
+    return 0
+  fi
+  if ! actual=$(git rev-parse -q --verify ":$f"); then
+    actual=""
+  fi
   if [ "$actual" != "$expected" ]; then
     echo "ERROR: staged $f blob ${actual:0:8} != master ${expected:0:8}" >&2
     return 1
@@ -119,24 +136,13 @@ verify_index_blob() {
   echo "  verify: $f index matches master (${expected:0:8})"
 }
 
-# Index eng-log = HEAD blob (not worktree). Avoids "local changes would be overwritten"
-# when worktree already has a partial ve-englog append from a failed attempt.
-englog_reset_index_to_head() {
-  if [ ! -f "$ENG_REL" ]; then
-    return 0
+# An older version of this script set skip-worktree on the eng-log (for the append-only
+# log). A bit left set by such a run makes git refuse the merge, so clear it, out loud.
+englog_clear_stale_skip_worktree() {
+  if git ls-files -v -- "$ENG_REL" | grep -q '^S '; then
+    echo "  $ENG_REL: clearing a skip-worktree bit left by an older merge"
+    git update-index --no-skip-worktree -- "$ENG_REL"
   fi
-  git update-index --no-skip-worktree -- "$ENG_REL" 2>/dev/null || true
-  local hash
-  hash=$(git rev-parse "HEAD:${ENG_REL}" 2>/dev/null || true)
-  if [ -z "$hash" ]; then
-    hash=$(git rev-parse ":${ENG_REL}" 2>/dev/null || true)
-  fi
-  if [ -z "$hash" ]; then
-    return 0
-  fi
-  # 100644 is the blob. Never apply that mode to the root symlink path.
-  git update-index --cacheinfo 100644,"$hash","$ENG_REL"
-  echo "  $ENG_REL: index reset to HEAD (${hash:0:8})"
 }
 
 # Clear partial/failed merge staging so read-tree can run.
@@ -144,12 +150,15 @@ clear_partial_index() {
   echo "  Clearing partial index state (git reset HEAD) before index-first path"
   git reset HEAD >/dev/null 2>&1 || true
   git merge --abort 2>/dev/null || true
-  englog_reset_index_to_head
 }
 
 englog_merge_via_driver() {
   local branch="$1"
   local base ancestor ours theirs
+  if [ -z "$(git ls-tree --name-only "$pre_head" -- "$ENG_REL")$(git ls-tree --name-only "$branch" -- "$ENG_REL")" ]; then
+    echo "  note: no $ENG_REL on either branch; nothing to append"
+    return 0
+  fi
   if [ ! -x ./git-merge-drivers/ve-englog ]; then
     echo "WARNING: ve-englog missing; eng-log append skipped" >&2
     return 1
@@ -317,17 +326,14 @@ finish_specials_and_englog() {
   local branch="$1"
   restore_special "$TODO_REL" "$pre_todo"
   restore_special project-facts.md "$pre_facts"
-  verify_index_blob "$TODO_REL" "$pre_todo"
-  verify_index_blob project-facts.md "$pre_facts"
+  verify_index_blob "$TODO_REL" "$pre_todo" || return 1
+  verify_index_blob project-facts.md "$pre_facts" || return 1
   checkout_merged_worktree_skip_special
   write_merge_head
-  englog_merge_via_driver "$branch" || true
-  # Stage eng-log via its blob hash. The path is the blob, not the root symlink.
+  englog_merge_via_driver "$branch" || return 1
+  # Stage the blob path (work-history/...), never the root symlink.
   if [ -f "$ENG_REL" ]; then
-    local h
-    h=$(git hash-object "$ENG_REL")
-    git update-index --cacheinfo 100644,"$h","$ENG_REL" 2>/dev/null || \
-      git add -- "$ENG_REL" 2>/dev/null || true
+    git add -- "$ENG_REL" || return 1
   fi
 }
 
@@ -349,27 +355,55 @@ merge_ff_index() {
   finish_specials_and_englog "$branch"
 }
 
+# sandbox_tmp NAME: a new empty file in project.config sandbox_dir (relative to this
+# worktree, or absolute). No project.config or sandbox_dir: an error, never /tmp.
+sandbox_tmp() {
+  local d
+  if [ ! -f project.config ]; then
+    echo "ERROR: $ROOT/project.config missing; it names sandbox_dir for scratch files" >&2
+    return 1
+  fi
+  d=$(sed -n 's/^sandbox_dir=//p' project.config | tail -1)
+  if [ -z "$d" ]; then
+    echo "ERROR: sandbox_dir has no value in $ROOT/project.config" >&2
+    return 1
+  fi
+  case "$d" in /*) ;; *) d="$ROOT/$d" ;; esac
+  if [ ! -d "$d" ] || [ ! -w "$d" ]; then
+    echo "ERROR: sandbox_dir $d is not a writable directory" >&2
+    return 1
+  fi
+  mktemp "$d/.$1.XXXXXX"
+}
+
 merge_index_first() {
   local branch="$1"
-  local base tree mt_out mt_rc
+  local base tree mt_out mt_rc mt_err
   echo "  path: index-first (merge-tree + read-tree)"
   clear_partial_index
   base=$(git merge-base HEAD "$branch")
-  mt_out=$(git merge-tree --write-tree --merge-base="$base" HEAD "$branch" 2>&1)
+  # stdout's first line is the tree id. Merge drivers print to stderr; that goes to a
+  # sandbox file (never /tmp), shown on failure, removed after.
+  mt_err=$(sandbox_tmp merge-tree-stderr) || return 1
+  mt_out=$(git merge-tree --write-tree --merge-base="$base" HEAD "$branch" 2>"$mt_err")
   mt_rc=$?
   if [ "$mt_rc" -ne 0 ]; then
     echo "ERROR: merge-tree failed (rc=$mt_rc); not read-tree'ing" >&2
     printf '%s\n' "$mt_out" >&2
+    cat "$mt_err" >&2
+    rm -f "$mt_err"
     return 1
   fi
+  sed 's/^/  merge-tree: /' "$mt_err"
+  rm -f "$mt_err"
   tree=$(printf '%s\n' "$mt_out" | head -n 1)
-  if [ -z "$tree" ]; then
-    echo "ERROR: merge-tree produced empty tree" >&2
+  if ! [[ "$tree" =~ ^[0-9a-f]{40,64}$ ]]; then
+    echo "ERROR: merge-tree's first stdout line is not a tree id: '$tree'" >&2
     return 1
   fi
   echo "  merge-tree OK → ${tree:0:8}"
   if ! git read-tree --reset "$tree"; then
-    echo "ERROR: read-tree failed (dirty index, or a leftover append-only ENGINEERING_LOG.md)" >&2
+    echo "ERROR: read-tree failed" >&2
     return 1
   fi
   finish_specials_and_englog "$branch"
@@ -379,25 +413,20 @@ merge_index_first() {
 merge_git_ort() {
   local branch="$1"
   echo "  path: git merge --no-ff --no-commit"
-  englog_reset_index_to_head
-  git update-index --skip-worktree -- "$ENG_REL" 2>/dev/null || true
   if ! git merge --no-ff --no-commit --no-autostash "$branch"; then
-    git update-index --no-skip-worktree -- "$ENG_REL" 2>/dev/null || true
     return 1
   fi
   restore_special "$TODO_REL" "$pre_todo"
   restore_special project-facts.md "$pre_facts"
-  verify_index_blob "$TODO_REL" "$pre_todo"
-  verify_index_blob project-facts.md "$pre_facts"
-  englog_merge_via_driver "$branch" || true
+  verify_index_blob "$TODO_REL" "$pre_todo" || return 1
+  verify_index_blob project-facts.md "$pre_facts" || return 1
+  englog_merge_via_driver "$branch" || return 1
   if [ -f "$ENG_REL" ]; then
-    local h
-    h=$(git hash-object "$ENG_REL")
-    git update-index --cacheinfo 100644,"$h","$ENG_REL" 2>/dev/null || \
-      git add -- "$ENG_REL" 2>/dev/null || true
+    git add -- "$ENG_REL" || return 1
   fi
-  git update-index --no-skip-worktree -- "$ENG_REL" 2>/dev/null || true
 }
+
+englog_clear_stale_skip_worktree
 
 merge_rc=0
 set +e
@@ -417,7 +446,6 @@ else
   if [ "$merge_rc" -ne 0 ]; then
     echo "  git merge failed (rc=$merge_rc); falling back to index-first path" >&2
     git merge --abort 2>/dev/null || true
-    git update-index --no-skip-worktree -- "$ENG_REL" 2>/dev/null || true
     merge_index_first "$BRANCH"
     merge_rc=$?
   fi
@@ -432,20 +460,19 @@ if [ "$merge_rc" -eq 0 ]; then
 fi
 set -e
 
-cat <<EOF
-
-========================================================================
-SPECIAL FILES — REQUIRED FOR EVERY MERGE (not only when these paths diff)
-Branch: $BRANCH
-Merge exit code: $merge_rc
-========================================================================
+printf '\n%s\n%s\nBranch: %s\nMerge exit code: %s\n%s\n' \
+  "========================================================================" \
+  "SPECIAL FILES — REQUIRED FOR EVERY MERGE (not only when these paths diff)" \
+  "$BRANCH" "$merge_rc" \
+  "========================================================================"
+cat <<'EOF'
 
 ENGINEERING_LOG.md
   ve-englog appends the branch tail onto master. The file is a normal file.
 
 TODO.md / project-facts.md
   merge=ve-special-ours keeps master in git index; restore_special enforces master on disk.
-  Then review TODO items the branch touched or made stale, and update them: tick done with a note, reword, or remove (`./orch/todo-close` / `./orch/todo-append`, or a direct edit when closing is not the right change). A stale or open TODO is never by itself a reason to refuse or block a merge. Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
+  Then review TODO items the branch touched or made stale, and update them: tick done with a note, reword, or remove (./orch/todo-close / ./orch/todo-append, or a direct edit when closing is not the right change). A stale or open TODO is never by itself a reason to refuse or block a merge. Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
   Also apply project-facts prune/add vs the branch delta.
 
 app/versionCode.txt (when either branch has it)
@@ -457,7 +484,7 @@ POST-MERGE CHECK (do this before ./build_app):
   → must include feature paths (e.g. .kt), not ONLY ENGINEERING_LOG.md
   If only eng-log is staged → FAILED. Do not build_app. See docs/obsolete/MERGE_POSTMORTEM_IMPROVE_PUMP_CLASSIFICATION.md
 
-Next: complete the TODO and project-facts updates above → git status → ./build_app --standard --test (never --play)
+Next: complete the TODO and project-facts updates above → git status → ./build_app --standard --test --unit-test (never --play)
 ========================================================================
 EOF
 
@@ -465,5 +492,5 @@ if [ "$merge_rc" -ne 0 ]; then
   echo "merge-branch-into-master: FAILED (rc=$merge_rc)" >&2
   exit "$merge_rc"
 fi
-echo "merge-branch-into-master: staged (no commit). Complete special files, then ./build_app --standard --test." >&2
+echo "merge-branch-into-master: staged (no commit). Complete special files, then ./build_app --standard --test --unit-test." >&2
 exit 0

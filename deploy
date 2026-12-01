@@ -20,8 +20,10 @@
 #
 #     -t, --test   Install the test build ('- **Test build:**' in project-facts.md) instead of the
 #                  standard build. Its app id is read from the APKs (e.g. a .test suffix).
-#                  Refused when the test build is missing, not from HEAD (HEAD may be the F-Droid
-#                  recipe commit right after it), from an earlier commit than the standard build, or (a test build type) has the standard app's id.
+#                  Refused when the test build is missing, not this tree's build (HEAD may be a
+#                  no-build commit after it: docs, TODO, F-Droid recipe; android-build-info
+#                  same-build), from an earlier commit than the standard build, or (a test build
+#                  type) has the standard app's id. Prints the commit the APKs were built from.
 #     -c, --clean  Uninstall the APKs' own app id before install (UNINSTALL_FIRST=1). That
 #                  removes that app's data; no other package is touched. An app that is not
 #                  installed is reported and skipped; a failed uninstall stops that device.
@@ -31,8 +33,9 @@
 #     -l, --launch Start the app's launcher activity after a successful install.
 #     -p, --play   Upload the Play bundle the last ./build_app --play recorded and release it to
 #                  Internal testing and alpha (closed testing) in one commit, sent for review.
-#                  Refused when the bundle is missing, not from HEAD (or the F-Droid recipe commit
-#                  right after it), not the commit an F-Droid recipe names, changed since the build,
+#                  Refused when the bundle is missing, not this tree's build (HEAD may be a
+#                  no-build commit after it: docs, TODO, F-Droid recipe; same-build), not the
+#                  commit an F-Droid recipe names, changed since the build,
 #                  its versionCode is already on Play or not above Play's highest, or it does not
 #                  end in 0 (versionCode policy: app/versionCode.txt is the base; store code =
 #                  base*10 + digit, 0 Play AAB, 1 armeabi-v7a, 2 arm64-v8a, 3 x86_64, 4-9
@@ -385,7 +388,7 @@ fi
 
 # ---------------------------------------------------------------------------
 # APK analysis (no adb yet). The APKs come from the build's record only (android-build-info
-# select: stamp present, files unchanged, --test checks against HEAD and the standard build).
+# select: stamp present, files unchanged, --test checks against HEAD's same build and the standard build).
 _DEPLOY_HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ ! -x "$_DEPLOY_HERE/android-build-info" ]; then
   echo "ERROR: $_DEPLOY_HERE/android-build-info missing (ships with the android-gradle build type)" >&2
@@ -394,13 +397,23 @@ fi
 selected=$("$_DEPLOY_HERE/android-build-info" select "$mode")
 outputs=()
 instr_paths=()
+BUILD_COMMIT=""
 while read -r _role _apk _rest; do
   case "$_role" in
+    built)
+      if [ -n "$BUILD_COMMIT" ] || [ -n "$_rest" ] || ! [[ "$_apk" =~ ^[0-9a-f]{40}$ ]]; then
+        echo "ERROR: android-build-info select printed '$_role $_apk $_rest'" >&2; exit 1
+      fi
+      BUILD_COMMIT="$_apk" ;;
     app) outputs+=("$_apk") ;;
     instr) instr_paths+=("$_apk") ;;
     *) echo "ERROR: android-build-info select printed '$_role $_apk $_rest'" >&2; exit 1 ;;
   esac
 done <<< "$selected"
+if [ -z "$BUILD_COMMIT" ]; then
+  echo "ERROR: android-build-info select printed no 'built <commit>' line" >&2
+  exit 1
+fi
 if [ ! -f "$_DEPLOY_HERE/orch/ve-resolve-orch" ]; then
   echo "ERROR: $_DEPLOY_HERE/orch/ve-resolve-orch missing (needed to locate the SDK aapt2)" >&2
   exit 1
@@ -492,6 +505,12 @@ if [ "$n_universal" -gt 1 ]; then
   exit 1
 fi
 echo "App id: $PKG  versionName: $VERSION_NAME  ($mode build, from $PKG_FROM)"
+_head=$(git rev-parse HEAD) || exit 1
+if [ "$BUILD_COMMIT" = "$_head" ]; then
+  echo "Built from $BUILD_COMMIT"
+else
+  echo "Built from $BUILD_COMMIT (HEAD ${_head:0:12} changes only no-build paths since that build)"
+fi
 for i in "${!test_paths[@]}"; do
   if [ "${test_pkgs[$i]}" = "$PKG" ]; then
     echo "ERROR: androidTest APK ${test_paths[$i]} has the app's own id $PKG" >&2

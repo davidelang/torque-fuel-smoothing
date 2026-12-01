@@ -8,20 +8,30 @@ Declaration: the COMMITTED project-facts.md of this worktree (app branch), secti
                                                          test app) or instrumentation:<variant>
                                                          (e.g. instrumentation:x86_64Debug: that
                                                          variant's app + its androidTest APK)
-  - **Unit tests:** <task>[, <task>...]                  optional; default 'test' (every module's
-                                                         unit tests of every enabled variant), e.g.
-                                                         testDebugUnitTest. Not 'none'.
+  - **Unit tests:** <task>[, <task>...]                  optional; when the line is present it is
+                                                         the exact task list. Otherwise
+                                                         project.config unit_test_task=, else one
+                                                         default task (one ABI flavor of the qa or
+                                                         debug type being built; or 'test' when
+                                                         there is no Android plugin). Not 'none'.
+                                                         build_app runs them only with --unit-test.
 Layout: Gradle's output-metadata.json files under app/build/outputs/apk (variantName, outputFile,
-applicationId, versionName). Nothing comes from project.config, no app id is hard-coded.
+applicationId, versionName). No app id is hard-coded. project.config unit_test_task= may name
+the unit-test task when project-facts has no Unit tests line (worktree file; not used for versionName).
 
   decl                       print the declaration (standard=..., test=...)
-  tasks standard|test|unit   gradle tasks for that build (unit: the unit-test tasks)
+  tasks standard|test|unit [kinds...]
+                             gradle tasks for that build (unit: the chosen unit-test tasks;
+                             optional kinds standard/test/play tell the default which type is
+                             being built)
+  unit-choice [kinds...]     line 1: the unit-test task(s); line 2: why they were chosen
   clean standard|test        delete the previous outputs of that build's variants (so every
                              output present afterwards was produced by this run)
   stamp standard|test        after gradle: record that build's APKs (commit, metadata, sha256) in
                              app/build/outputs/build_app/<kind>.json; fails if anything is missing
-  select standard|test       for deploy: check the stamp against HEAD (or HEAD's same build, see
-                             same-build), the files and (test) the standard stamp, then print
+  select standard|test       for deploy: check the stamp (test: against HEAD's same build, see
+                             same-build, and the standard stamp), the files, then print
+                             'built <commit>' (the recorded build commit) and
                              'app <apk>' / 'instr <apk> <id>' lines
   stamp-play AAB VERSIONCODE after build_app --play: record the signed bundle (commit, path,
                              sha256, Play versionCode = base*10) in app/build/outputs/build_app/play.json
@@ -41,8 +51,11 @@ applicationId, versionName). Nothing comes from project.config, no app id is har
                              the newest first-parent commit that changed a build input or carries
                              'Version-Name: new' (build_app -N). A docs/TODO/recipe-only commit
                              keeps its parent's source, so name and BuildConfig stay the same.
-  same-build COMMIT          exit 0 when HEAD is COMMIT or a descendant that changes only F-Droid
-                             recipe paths (RECIPE_PATHS): a build recorded at COMMIT is HEAD's build
+  same-build COMMIT          exit 0 when HEAD is COMMIT or a descendant that changes only no-build
+                             paths (build-skip decide, the same rule as a no-build commit): a build
+                             recorded at COMMIT is still this tree's build. Refused when any build
+                             input changed, when last-input (the versionName source) would change,
+                             or when COMMIT is not an ancestor of HEAD.
   fdroid list                print the tracked F-Droid recipes (fdroid/*.yml at HEAD), one per line
   fdroid show                per recipe: 'PATH COMMIT BASE CURRENTVERSION' (COMMIT as written)
   fdroid update COMMIT BASE  after build_app --play: point every recipe at COMMIT (each Builds entry:
@@ -139,13 +152,13 @@ def decl():
                 die("%s: Test build '%s' is the standard build type; a test build must differ" % (FACTS, v))
     if len(unit) > 1:
         die("%s: need at most one '- **Unit tests:**' line in '%s', found %d" % (FACTS, SECTION, len(unit)))
-    units = ["test"]
+    units = None
     if unit:
         units = [x.strip() for x in unit[0].split(",")]
         for t in units:
             if t == "none":
-                die("%s: '- **Unit tests:** none' is not allowed; every build_app run runs the unit "
-                    "tests (name the tasks, or drop the line for 'test')" % FACTS)
+                die("%s: '- **Unit tests:** none' is not allowed; name the tasks, or drop the line "
+                    "to use the default one-variant task (run with --unit-test)" % FACTS)
             if not TASK_RX.fullmatch(t):
                 die("%s: Unit tests item '%s' is not a Gradle task name (e.g. testDebugUnitTest)" % (FACTS, t))
             if PACKAGING_RX.fullmatch(t.rsplit(":", 1)[-1]):
@@ -155,9 +168,164 @@ def decl():
             die("%s: Unit tests lists a task twice" % FACTS)
     return {"standard": std[0], "test": items, "unit": units}
 
-def tasks(d, kind):
+ABI_PREF = ("x86_64", "x86", "arm64", "armv7", "armeabi", "arm64-v8a", "armeabi-v7a")
+ANDROID_PLUGIN_RX = re.compile(r'com\.android|id\(["\']com\.android|android\s*\{')
+PRODUCT_FLAVORS_RX = re.compile(r'productFlavors\s*\{')
+CREATE_FLAVOR_RX = re.compile(r'create\(\s*["\']([A-Za-z][A-Za-z0-9_]*)["\']\s*\)')
+IDENT_RX = re.compile(r'[A-Za-z][A-Za-z0-9_]*')
+
+def worktree_gradle_files():
+    out = []
+    skip = {".git", "build", ".gradle", ".gradle-home", "sandbox", "third_party", "node_modules"}
+    for root, dirs, files in os.walk("."):
+        dirs[:] = [d for d in dirs if d not in skip]
+        for fn in files:
+            if fn.endswith(".gradle") or fn.endswith(".gradle.kts"):
+                out.append(os.path.join(root, fn))
+    return out
+
+def gradle_text():
+    chunks = []
+    for p in worktree_gradle_files():
+        with open(p, encoding="utf-8", errors="replace") as f:
+            chunks.append(f.read())
+    return "\n".join(chunks)
+
+def is_android_project(text=None):
+    t = gradle_text() if text is None else text
+    return bool(ANDROID_PLUGIN_RX.search(t))
+
+def brace_block(text, open_idx):
+    depth = 0
+    for i in range(open_idx, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_idx + 1:i]
+    return text[open_idx + 1:]
+
+def skip_string(block, i):
+    q = block[i]
+    i += 1
+    while i < len(block) and block[i] != q:
+        if block[i] == "\\":
+            i += 2
+            continue
+        i += 1
+    return i + 1 if i < len(block) else i
+
+def groovy_flavor_names(block):
+    names, i, depth = [], 0, 0
+    while i < len(block):
+        if block[i] in "\"'":
+            i = skip_string(block, i)
+            continue
+        if block[i] == "{":
+            depth += 1
+            i += 1
+            continue
+        if block[i] == "}":
+            depth -= 1
+            i += 1
+            continue
+        if depth == 0:
+            m = IDENT_RX.match(block, i)
+            if m:
+                name = m.group(0)
+                j = m.end()
+                while j < len(block) and block[j].isspace():
+                    j += 1
+                if j < len(block) and block[j] == "{":
+                    names.append(name)
+                i = m.end()
+                continue
+        i += 1
+    return names
+
+def declared_flavors(text=None):
+    t = gradle_text() if text is None else text
+    names, seen = [], set()
+    for m in PRODUCT_FLAVORS_RX.finditer(t):
+        block = brace_block(t, m.end() - 1)
+        for n in CREATE_FLAVOR_RX.findall(block) + groovy_flavor_names(block):
+            if n not in seen:
+                seen.add(n)
+                names.append(n)
+    return names
+
+def pick_flavor(names):
+    if not names:
+        return None
+    lower = {n.lower(): n for n in names}
+    for pref in ABI_PREF:
+        if pref.lower() in lower:
+            return lower[pref.lower()]
+    for n in names:
+        if n.lower() != "play":
+            return n
+    return names[0]
+
+def config_val(key):
+    if not os.path.isfile("project.config"):
+        return ""
+    with open("project.config", encoding="utf-8") as f:
+        for raw in f:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith(key + "="):
+                val = line.split("=", 1)[1].strip()
+                if "@@" in val:
+                    return ""
+                return val
+    return ""
+
+def unit_build_type(d, building):
+    building = list(building or [])
+    test_types = [v for k, v in d["test"] if k == "buildtype"]
+    std = d["standard"]
+    # Prefer a declared test build type (e.g. qa): apps often enable JVM tests there,
+    # not on the standard debug type. --test being selected is not required; JVM tests
+    # do not depend on which APK is being packaged.
+    if test_types:
+        t = test_types[0]
+        return t, "%s test build" % t
+    return std, "%s standard build" % std
+
+def split_unit_tasks(s):
+    return [x.strip() for x in re.split(r"[,\s]+", s) if x.strip()]
+
+def unit_choice(d, building=None):
+    if d["unit"] is not None:
+        return list(d["unit"]), "project-facts: - **Unit tests:** %s" % ", ".join(d["unit"])
+    cfg = config_val("unit_test_task")
+    if cfg:
+        tasks = split_unit_tasks(cfg)
+        if not tasks:
+            die("project.config unit_test_task= is empty")
+        for t in tasks:
+            if not TASK_RX.fullmatch(t):
+                die("project.config unit_test_task: '%s' is not a Gradle task name" % t)
+            if PACKAGING_RX.fullmatch(t.rsplit(":", 1)[-1]):
+                die("project.config unit_test_task: '%s' is a packaging task" % t)
+        return tasks, "project.config unit_test_task=%s" % cfg
+    typ, typ_why = unit_build_type(d, building)
+    text = gradle_text()
+    if not is_android_project(text):
+        return ["test"], "default: test (no Android plugin; every module's test task)"
+    flav = pick_flavor(declared_flavors(text))
+    if flav:
+        task = "test%s%sUnitTest" % (cap(flav), cap(typ))
+        return [task], "default: %s flavor of the %s (JVM tests do not depend on ABI)" % (flav, typ_why)
+    task = "test%sUnitTest" % cap(typ)
+    return [task], "default: the %s, no ABI flavors" % typ_why
+
+
+def tasks(d, kind, building=None):
     if kind == "unit":
-        return d["unit"]
+        return unit_choice(d, building)[0]
     if kind == "standard":
         return ["assemble" + cap(d["standard"])]
     if not d["test"]:
@@ -303,8 +471,10 @@ def select(d, kind):
         if std["commit"] != s["commit"] and is_ancestor(s["commit"], std["commit"]):
             die("the test build (%s) is from an earlier commit than the regular build (%s); run ./build_app --test"
                 % (s["commit"][:12], std["commit"][:12]))
-        if same_build(s["commit"]):
-            die("the test build is from %s, not HEAD %s; run ./build_app --test" % (s["commit"][:12], head[:12]))
+        why = same_build(s["commit"])
+        if why:
+            die("the test build is from %s, not HEAD %s (%s); run ./build_app --test"
+                % (s["commit"][:12], head[:12], why))
         std_ids = {e["application_id"] for e in std["entries"] if e["role"] == "app"}
         for e in s["entries"]:
             if e["role"] == "app" and e["item"].startswith("buildtype:") and e["application_id"] in std_ids:
@@ -314,6 +484,7 @@ def select(d, kind):
             die("%s (recorded by the %s build) is missing; run ./build_app --%s" % (e["apk"], kind, kind))
         if sha256(e["apk"]) != e["sha256"]:
             die("%s changed since the %s build recorded it; run ./build_app --%s" % (e["apk"], kind, kind))
+    print("built %s" % s["commit"])
     for e in s["entries"]:
         if e["role"] == "app":
             print("app %s" % e["apk"])
@@ -340,8 +511,10 @@ def select_play():
     for k in ("commit", "aab", "sha256", "version_code"):
         if k not in s:
             die("%s/play.json lacks '%s'; run ./build_app --play" % (STAMP_DIR, k))
-    if same_build(s["commit"]):  # HEAD, or the F-Droid recipe commit build_app --play made right after it
-        die("the Play bundle is from %s, not HEAD %s; run ./build_app --play" % (s["commit"][:12], head[:12]))
+    why = same_build(s["commit"])  # HEAD, or no-build commits (recipe, docs, TODO) after the build
+    if why:
+        die("the Play bundle is from %s, not HEAD %s (%s); run ./build_app --play"
+            % (s["commit"][:12], head[:12], why))
     if not os.path.isfile(s["aab"]):
         die("%s (recorded by the play build) is missing; run ./build_app --play" % s["aab"])
     if sha256(s["aab"]) != s["sha256"]:
@@ -469,34 +642,31 @@ def version_name(rev="HEAD"):
 
 RECIPE_RX = re.compile(r"fdroid/[^/]+\.yml")
 CHANGELOG_DIR = "fastlane/metadata/android/en-US/changelogs"
-CHANGELOG_RX = re.compile(r"fastlane/metadata/android/[^/]+/changelogs/[0-9]+\.txt")
-
-def recipe_path(p):
-    """F-Droid recipe paths: the recipe itself and fastlane changelogs (no build input)."""
-    return bool(RECIPE_RX.fullmatch(p) or CHANGELOG_RX.fullmatch(p))
 
 def same_build(commit, head="HEAD"):
-    """'' when HEAD is commit or descends from it through recipe-only changes, else the reason."""
+    """'' when HEAD is commit or descends from it through no-build-only changes
+    (build-skip decide: the same rule as a no-build commit and versionName), else the reason."""
     c = git("rev-parse", "--verify", commit + "^{commit}").strip()
     h = git("rev-parse", "--verify", head + "^{commit}").strip()
     if c == h:
         return ""
     if not is_ancestor(c, h):
         return "%s is not an ancestor of HEAD %s" % (c[:12], h[:12])
-    # Every commit after the build changes recipe paths and nothing else (no merges, no empty commits).
-    for x in git("rev-list", "--parents", "%s..%s" % (c, h)).split("\n"):
-        if not x:
-            continue
-        ids = x.split()
-        if len(ids) != 2:
-            return "%s after %s is a merge" % (ids[0][:12], c[:12])
-        changed = [p for p in git("diff", "--name-only", "-z", "--no-renames", ids[1], ids[0]).split("\0") if p]
-        other = [p for p in changed if not recipe_path(p)]
-        if other:
-            return "HEAD %s changes %s since %s (more than the F-Droid recipe)" % (h[:12], ", ".join(other[:5]), c[:12])
-        if not changed:
-            return "%s after %s changes nothing (a later commit, not the build's)" % (ids[0][:12], c[:12])
-    return ""
+    # decide always compares the checkout HEAD; same-build is only called for that HEAD.
+    if git("rev-parse", "HEAD").strip() != h:
+        die("same-build: head %s is not the checkout HEAD" % h[:12])
+    if not os.path.isfile(BUILD_SKIP):
+        die("%s is missing (it ships with android-build-info in the android-gradle build kit)" % BUILD_SKIP)
+    r = subprocess.run([sys.executable, BUILD_SKIP, "decide", c],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode != 0:
+        die("build-skip decide %s failed: %s" % (c[:12], r.stderr.decode(errors="replace").strip()))
+    out = r.stdout.decode().strip()
+    if out.startswith("SKIP "):
+        return ""
+    if out.startswith("BUILD "):
+        return out[6:]
+    die("build-skip decide printed %r, not SKIP or BUILD" % out)
 
 def recipes(rev="HEAD"):
     return sorted(p for p in git("ls-tree", "-r", "-z", "--name-only", rev, "--", "fdroid").split("\0")
@@ -764,12 +934,25 @@ def main(argv):
         d = decl()
         print("standard=%s" % d["standard"])
         print("test=%s" % (",".join("%s:%s" % x for x in d["test"]) or "none"))
-        print("unit=%s" % ",".join(d["unit"]))
+        print("unit=%s" % ("" if d["unit"] is None else ",".join(d["unit"])))
+        return 0
+    if argv[:1] == ["unit-choice"]:
+        building = argv[1:]
+        for b in building:
+            if b not in ("standard", "test", "play"):
+                die("unit-choice kinds are standard, test, and/or play, not %s" % b)
+        ts, why = unit_choice(decl(), building)
+        print(" ".join(ts))
+        print(why)
         return 0
     if len(argv) >= 4 and argv[0] == "unit-report":
         return unit_report(argv[1], argv[2], argv[3:])
-    if argv == ["tasks", "unit"]:
-        print(" ".join(tasks(decl(), "unit")))
+    if argv[:1] == ["tasks"] and argv[1:2] == ["unit"]:
+        building = argv[2:]
+        for b in building:
+            if b not in ("standard", "test", "play"):
+                die("tasks unit kinds are standard, test, and/or play, not %s" % b)
+        print(" ".join(tasks(decl(), "unit", building)))
         return 0
     if len(argv) != 2 or argv[0] not in ("tasks", "clean", "stamp", "select") or argv[1] not in ("standard", "test"):
         print(__doc__, file=sys.stderr)
