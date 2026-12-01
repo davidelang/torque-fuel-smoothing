@@ -36,6 +36,8 @@ rules = [
   { action = "allow", tool = "bash", pattern = "./orch/reset-to-builds.sh*" },
   { action = "allow", tool = "bash", pattern = "./generate_pr.sh*" },
   { action = "allow", tool = "bash", pattern = "./orch/prepare-pr-rewrite*" },
+  { action = "allow", tool = "bash", pattern = "./android-build-info fdroid check*" },
+  { action = "allow", tool = "bash", pattern = "./android-build-info version-name*" },
   { action = "allow", tool = "bash", pattern = "./orch/plans-scope*" },
   { action = "allow", tool = "bash", pattern = "./orch/todo-open*" },
   { action = "allow", tool = "bash", pattern = "./orch/englog-recent*" },

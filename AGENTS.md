@@ -20,6 +20,9 @@ This is the law for every agent and tool. Your role card comes from the launcher
 - Tags are `<branch>/builds|deployed|works`; on `master` they are unprefixed. `backup-<branch>` comes only from `./orch/prepare-pr-rewrite`; never move or delete it. Agents do not deploy and do not move `works`.
 - Run helpers as `./helper` from your checkout. No `cd … && ./helper`.
 
+## Merge
+- A stale or open TODO is never by itself a reason to refuse or block a merge. The PR and merge steps review items the branch touched or made stale and update them (tick done with a note, reword, or remove). Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
+
 ## Retry
 - A typo-class red build (typo, missing import, syntax) is fixed in place and does not count.
 - Any other failure counts. Each approach gets an original plus two fixups. Then reset with `./orch/reset-to-builds.sh` (or `--head` for uncommitted junk) and start a new original. Not during a `/prepare-local-pr` history rewrite: there a red build revises the rewrite plan.

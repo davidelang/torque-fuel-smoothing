@@ -445,7 +445,8 @@ ENGINEERING_LOG.md
 
 TODO.md / project-facts.md
   merge=ve-special-ours keeps master in git index; restore_special enforces master on disk.
-  Still required: todo-close / todo-append vs branch+PR; project-facts prune/add vs branch delta.
+  Then review TODO items the branch touched or made stale, and update them: tick done with a note, reword, or remove (`./orch/todo-close` / `./orch/todo-append`, or a direct edit when closing is not the right change). A stale or open TODO is never by itself a reason to refuse or block a merge. Only something that makes the merged result wrong blocks a merge; a fixable item is fixed in place rather than reported as a blocker.
+  Also apply project-facts prune/add vs the branch delta.
 
 app/versionCode.txt (when either branch has it)
   The staged file is the larger integer of the two branches. deploy --play ships that number.
@@ -456,7 +457,7 @@ POST-MERGE CHECK (do this before ./build_app):
   → must include feature paths (e.g. .kt), not ONLY ENGINEERING_LOG.md
   If only eng-log is staged → FAILED. Do not build_app. See docs/obsolete/MERGE_POSTMORTEM_IMPROVE_PUMP_CLASSIFICATION.md
 
-Next: complete TODO + project-facts protocol → git status → ./build_app --standard --test (never --play)
+Next: complete the TODO and project-facts updates above → git status → ./build_app --standard --test (never --play)
 ========================================================================
 EOF
 

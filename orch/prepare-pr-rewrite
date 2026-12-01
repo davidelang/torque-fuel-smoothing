@@ -5,7 +5,23 @@
   ./orch/prepare-pr-rewrite --redo [TARGET]        redo: backup-<branch> exists and stays; reset to merge-base(TARGET, HEAD) again
   ./orch/prepare-pr-rewrite --plan-input [TARGET]  read-only: write $SANDBOX/PRs/rewrite-input-<branch>.md
   ./orch/prepare-pr-rewrite --check [TARGET]       final check
+  ./orch/prepare-pr-rewrite --fdroid [TARGET]      after the last step: retarget the F-Droid recipe, commit
+  ./orch/prepare-pr-rewrite --fdroid-commit REV [TARGET]
+                                                   the same, naming REV explicitly
 TARGET defaults to master. The reference is backup-<branch> (or HEAD before the first start).
+
+F-Droid recipe (fdroid/*.yml, projects on the android-gradle kit; see ./android-build-info): it names
+one release commit by hash, which the rewrite replaces. --fdroid points it at the rewritten commit:
+  - the recipe's commit is still an ancestor of HEAD: kept (only versionName is refreshed);
+  - else the newest commit in merge-base..HEAD whose app/versionCode.txt is the recipe's base and whose
+    tree equals the old commit's, apart from the recipe, changelogs, log and infra paths (the same
+    release content, rewritten);
+  - else nothing changes and it lists the candidates (same versionCode base): pick the commit whose
+    content is the release, tell David, and run --fdroid-commit REV.
+The new commit "Point the F-Droid recipe at <sha> (<versionName>)" carries the recipe and one log
+entry; HEAD before it is what it may name (a commit cannot name itself). --check fails while a recipe
+names a commit off this branch or a versionName that commit does not build. A recipe that points off
+the branch is this fixable step, never a reason to abandon the PR.
 
 Kinds of paths:
   log    paths with merge=ve-englog in .gitattributes (ENGINEERING_LOG.md). Append-only: never written
@@ -356,6 +372,117 @@ def reset(c, redo):
     for p in c.infra_conflict:
         print("RESOLVE %s: branch and %s both changed it; conflict markers are in the file. Keep %s's version plus the branch's own change (git diff %s %s -- %s), then include it in the first commit." % (p, c.target, c.target, c.fork[:9], c.tag, p))
     print("Then per step: ./orch/append-to-engineering-log one entry, and name %s in that commit. Final: ./orch/prepare-pr-rewrite --check %s" % (" ".join(c.logs), c.target))
+    if any(FDROID_PATH.fullmatch(p) for p in tree_paths(c.ref) if p.startswith("fdroid/")):
+        print("F-DROID: %s carries an F-Droid recipe naming a commit this rewrite replaces; after the last step run "
+              "./orch/prepare-pr-rewrite --fdroid %s (before --check)" % (c.tag, c.target))
+
+FDROID_INFO = "./android-build-info"
+
+def fdroid_recipes():
+    """[(path, commit as written, base, CurrentVersion)] of the tracked recipes; [] when there are none."""
+    if not git("ls-tree", "-r", "--name-only", "HEAD", "--", "fdroid").strip():
+        return []
+    if not os.path.isfile(FDROID_INFO):
+        die("fdroid/ is tracked but %s is missing (it ships with the android-gradle build type)" % FDROID_INFO)
+    p = subprocess.run([FDROID_INFO, "fdroid", "show"], capture_output=True, text=True)
+    if p.returncode:
+        die("%s fdroid show failed:\n%s" % (FDROID_INFO, p.stderr.strip()))
+    out = []
+    for line in p.stdout.splitlines():
+        path, commit, base, name = line.split(" ", 3)
+        out.append((path, commit, int(base), name))
+    return out
+
+def fdroid_check_problem():
+    """'' when every recipe is consistent (android-build-info fdroid check), else its error text."""
+    if not fdroid_recipes():
+        return ""
+    p = subprocess.run([FDROID_INFO, "fdroid", "check"], capture_output=True, text=True)
+    sys.stdout.write(p.stdout)
+    return p.stderr.strip() if p.returncode else ""
+
+def file_base_at(rev):
+    v = show(rev, "app/versionCode.txt").decode(errors="replace").strip()
+    return int(v) if re.fullmatch(r"[0-9]+", v) else None
+
+def fdroid(c, explicit):
+    rs = fdroid_recipes()
+    if not rs:
+        print("FDROID none: no fdroid/*.yml is tracked")
+        return
+    dirty = [l for l in git("status", "--porcelain", "--untracked-files=no", "--no-renames").splitlines() if l]
+    if dirty:
+        die("uncommitted tracked changes; commit them first (this step commits the recipe):\n" + "\n".join(dirty))
+    olds = {r[1] for r in rs}
+    bases = {r[2] for r in rs}
+    if len(olds) != 1 or len(bases) != 1:
+        die("the recipes name different commits or bases: %s" % "; ".join("%s %s base %d" % r[:3] for r in rs))
+    old, base = olds.pop(), bases.pop()
+    old_full = git("rev-parse", "-q", "--verify", old + "^{commit}", check=False).strip()
+    if explicit:
+        new = git("rev-parse", "-q", "--verify", explicit + "^{commit}", check=False).strip() or die("--fdroid-commit %s is not a commit" % explicit)
+        if not ok("merge-base", "--is-ancestor", new, "HEAD"):
+            die("--fdroid-commit %s is not on this branch (not an ancestor of HEAD)" % explicit)
+        how = "named with --fdroid-commit"
+    elif old_full and ok("merge-base", "--is-ancestor", old_full, "HEAD"):
+        new, how = old_full, "already on this branch"
+    else:
+        cands = [h for h in git("rev-list", "%s..HEAD" % c.base).split() if file_base_at(h) == base]
+        if not old_full:
+            die("the recipe names %s, which is not in this repository, so the rewritten commit cannot be found by "
+                "content. Commits on this branch with versionCode base %d:\n%s\nPick the one whose content is the "
+                "release, tell David, then: ./orch/prepare-pr-rewrite --fdroid-commit <commit> %s"
+                % (old, base, fmt_cands(cands, None, c), c.target))
+        skip = set(c.logs) | set(c.infra)
+        same = [h for h in cands if not [p for p in git("diff", "--name-only", "-z", "--no-renames", old_full, h).split("\0")
+                                          if p and p not in skip and not FDROID_PATH.fullmatch(p)]]
+        if not same:
+            die("the recipe names %s, which is not on this branch (the history rewrite replaced it), and no rewritten "
+                "commit has its content. Commits on this branch with versionCode base %d (product files that differ "
+                "from %s):\n%s\nThis is fixable: pick the commit whose content is the release (normally the last "
+                "one: it holds every change the release had plus what followed), tell David that F-Droid will build "
+                "that content as base %d, then: ./orch/prepare-pr-rewrite --fdroid-commit <commit> %s"
+                % (old_full[:12], base, old_full[:9], fmt_cands(cands, old_full, c), base, c.target))
+        new, how = same[0], "the rewritten copy of %s (same content)" % old_full[:12]
+    p = subprocess.run([FDROID_INFO, "fdroid", "retarget", new], capture_output=True, text=True)
+    if p.returncode:
+        die("%s fdroid retarget %s failed:\n%s" % (FDROID_INFO, new[:12], p.stderr.strip()))
+    paths = p.stdout.split()
+    q = subprocess.run([FDROID_INFO, "version-name", new], capture_output=True, text=True)
+    if q.returncode or not q.stdout.strip():
+        die("%s version-name %s failed:\n%s" % (FDROID_INFO, new[:12], q.stderr.strip()))
+    vname = q.stdout.strip()
+    if not paths:
+        print("FDROID-OK recipe already names %s (%s, %s)" % (new[:12], vname, how))
+    else:
+        append_log("## %s - F-Droid recipe retargeted\n\n- %s now name %s (%s), %s; versionCode base %d unchanged."
+                   % (datetime.date.today().isoformat(), ", ".join(paths), new[:12], vname, how, base))
+        git("commit", "-q", "--only", "-m", "Point the F-Droid recipe at %s (%s)" % (new[:9], vname),
+            "-m", "The recipe named %s; %s is %s on this branch. F-Droid builds that commit as versionCode base %d."
+            % (old[:12], new[:12], how, base), "--", *paths, *c.logs)
+        print("FDROID-RETARGETED %s -> %s (%s, %s); committed %s" % (old[:12], new[:12], vname, how, git("rev-parse", "--short", "HEAD").strip()))
+    problem = fdroid_check_problem()
+    if problem:
+        die(problem)
+
+FDROID_PATH = re.compile(r"fdroid/[^/]+\.yml|fastlane/metadata/android/[^/]+/changelogs/[0-9]+\.txt")
+
+def fmt_cands(cands, old, c):
+    if not cands:
+        return "  (none: no commit on this branch has that versionCode base; a new release needs ./build_app --play)"
+    out = []
+    skip = set(c.logs) | set(c.infra)
+    for h in cands[:10]:
+        subj = git("log", "-1", "--format=%s", h).strip()
+        if old:
+            n = len([p for p in git("diff", "--name-only", "-z", "--no-renames", old, h).split("\0")
+                     if p and p not in skip and not FDROID_PATH.fullmatch(p)])
+            out.append("  %s %s (%d product file(s) differ)" % (h[:12], subj, n))
+        else:
+            out.append("  %s %s" % (h[:12], subj))
+    if len(cands) > 10:
+        out.append("  ... %d more" % (len(cands) - 10))
+    return "\n".join(out)
 
 def check(c):
     bad = []
@@ -378,6 +505,9 @@ def check(c):
             bad.append("infra %s at HEAD is not the expected copy (%s: %s)" % (p, c.kind[p], {"infra-target": c.target, "infra-branch": c.tag, "infra-merged": "3-way merge %s+%s" % (c.tag, c.target)}[c.kind[p]]))
     for p in c.conflict:
         print("NOTE: %s also changed on %s since the fork: confirm by hand that HEAD keeps both changes" % (p, c.target))
+    problem = fdroid_check_problem()
+    if problem:
+        bad.append("F-Droid recipe (fixable: ./orch/prepare-pr-rewrite --fdroid %s, then --check again): %s" % (c.target, problem))
     print("LOG %s; INFRA %d path(s) checked" % (" ".join(c.logs), len(c.infra)))
     if bad:
         die("check failed:\n  " + "\n  ".join(bad))
@@ -463,6 +593,10 @@ def main():
                    help="read-only: write $SANDBOX/PRs/rewrite-input-<branch>.md")
     g.add_argument("-c", "--check", action="store_true",
                    help="final check")
+    g.add_argument("-f", "--fdroid", action="store_true",
+                   help="point the F-Droid recipe at the rewritten release commit and commit it")
+    g.add_argument("--fdroid-commit", metavar="REV",
+                   help="like --fdroid, naming the release commit REV explicitly")
     ap.add_argument("target", nargs="?", default="master", metavar="TARGET",
                     help="the branch to rewrite onto (default: master)")
     a = ap.parse_args()
@@ -470,6 +604,8 @@ def main():
         reset(Ctx(a.target, need_tag=True), redo=True)
     elif a.check:
         check(Ctx(a.target, need_tag=True))
+    elif a.fdroid or a.fdroid_commit:
+        fdroid(Ctx(a.target, need_tag=None), a.fdroid_commit)
     elif a.plan_input:
         plan_input(Ctx(a.target, need_tag=None))
     else:
