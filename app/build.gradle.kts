@@ -110,21 +110,22 @@ android {
         val described = providers.exec {
             workingDir = project.rootDir
             isIgnoreExitValue = true
-            // versionName: the build kit's commit-only rule (android-build-info version-name);
+            // versionName: the build kit's rule (android-build-info version-name): git describe of the
+            // newest commit that changed a build input, so docs/TODO/recipe-only commits keep the name;
             // the same on any branch, detached, after a merge and in F-Droid's clone.
-            commandLine("git", "describe", "--always", "--abbrev=9", "--exclude", "*+*", "--exclude", "*-start")
+            commandLine("python3", "android-build-info", "version-name")
         }
         val describeResult = described.result.get()
         if (describeResult.exitValue != 0) {
             val describeErr = described.standardError.asText.get().trim()
             error(
-                "versionName: git describe failed" +
+                "versionName: android-build-info version-name failed" +
                     if (describeErr.isEmpty()) "" else "\n$describeErr",
             )
         }
         val rawVersion = described.standardOutput.asText.get().trim()
         if (rawVersion.isEmpty()) {
-            error("versionName: git describe printed nothing")
+            error("versionName: android-build-info version-name printed nothing")
         }
         versionName = rawVersion
         if (!officialConfig) {
