@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""agent-user-config: write the per-user grok settings an agent user needs into its own
+grok config (${GROK_HOME:-~/.grok}/config.toml), because grok reads them only from user
+config (a project .grok/config.toml contributes only [mcp_servers], [plugins], [permission]):
+
+  [skills] disabled          the list in this tree's .grok/config.toml [skills] disabled
+                             (single source; grok ignores it there, so it is copied here)
+  [cli] auto_update = false  the binary changes only through canon's tools/grok-install
+  [compat.cursor] skills, rules, agents, mcps, hooks = false   ignore ~/.cursor leftovers
+  [features] active_agent_messages = false   when a --role given is planner or orchestrator
+                             (same split as the launchers; other roles keep the default)
+
+Run it as the agent user itself, with that user's HOME (one run per user, naming every role
+that user runs: --role planner --role reviewer). It edits only those keys and keeps
+everything else, refuses a config it cannot edit line by line (a key set as a dotted key or
+inline table elsewhere), checks the result parses to the intended values, keeps the old
+file as config.toml.bak and replaces it by rename. --dry-run prints the change only.
+Exit 1 with the reason on any failure.
+"""
+import argparse, difflib, os, re, sys, tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+QUIET_ROLES = {"planner", "orchestrator"}
+ROLES = {"planner", "orchestrator", "coder", "master", "executor", "reviewer", "tester", "primary"}
+
+def die(msg):
+    print("agent-user-config: FAIL: " + msg, file=sys.stderr)
+    sys.exit(1)
+
+def toml_value(v):
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, list):
+        return "[" + ", ".join('"%s"' % s.replace("\\", "\\\\").replace('"', '\\"') for s in v) + "]"
+    die("internal: unsupported value %r" % (v,))
+
+def header_of(line):
+    m = re.match(r'^\s*\[\s*([A-Za-z0-9_."-]+)\s*\]\s*(#.*)?$', line)
+    return m.group(1).replace('"', "") if m else None
+
+def set_key(lines, table, key, value):
+    """Set table.key = value in a TOML file kept as lines; returns new lines."""
+    text = toml_value(value)
+    start = None
+    for i, l in enumerate(lines):
+        if header_of(l) == table:
+            if start is not None:
+                die("[%s] appears twice" % table)
+            start = i
+    if start is None:
+        out = list(lines)
+        if out and out[-1].strip():
+            out.append("")
+        return out + ["[%s]" % table, "%s = %s" % (key, text)]
+    end = len(lines)
+    for j in range(start + 1, len(lines)):
+        if re.match(r"^\s*\[", lines[j]):
+            end = j
+            break
+    out = list(lines)
+    for j in range(start + 1, end):
+        m = re.match(r"^\s*%s\s*=" % re.escape(key), out[j])
+        if m:
+            rest = out[j][m.end():]
+            if rest.strip().startswith("[") and "]" not in rest:
+                die("[%s] %s is a multi-line array; edit it by hand" % (table, key))
+            out[j] = "%s = %s" % (key, text)
+            return out
+    ins = end
+    while ins > start + 1 and not out[ins - 1].strip():
+        ins -= 1
+    out.insert(ins, "%s = %s" % (key, text))
+    return out
+
+def get(d, dotted):
+    for p in dotted.split("."):
+        if not isinstance(d, dict) or p not in d:
+            return None
+        d = d[p]
+    return d
+
+def main():
+    ap = argparse.ArgumentParser(prog="agent-user-config",
+        usage="agent-user-config [-h] --role ROLE [--role ROLE ...] [--config FILE] [--dry-run]",
+        description="Write the per-user grok settings (skills disabled, auto_update off, Cursor "
+                    "compat off, agent messaging per role) into this user's grok config.",
+        epilog="Details: the comment at the top of orch/agent-user-config.")
+    ap.add_argument("--role", action="append", required=True, choices=sorted(ROLES),
+                    help="a role this user runs (repeat for each)")
+    ap.add_argument("--config", help="config file (default ${GROK_HOME:-~/.grok}/config.toml)")
+    ap.add_argument("--dry-run", action="store_true", help="print the change; write nothing")
+    a = ap.parse_args()
+
+    src = os.path.join(ROOT, ".grok", "config.toml")
+    try:
+        with open(src, "rb") as f:
+            disabled = get(tomllib.load(f), "skills.disabled")
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        die("cannot read %s: %s" % (src, e))
+    if not isinstance(disabled, list) or not all(isinstance(s, str) for s in disabled):
+        die("%s has no [skills] disabled list" % src)
+
+    home = os.environ.get("GROK_HOME") or os.path.join(os.path.expanduser("~"), ".grok")
+    cfg = a.config or os.path.join(home, "config.toml")
+    want = [("skills", "disabled", disabled), ("cli", "auto_update", False)]
+    want += [("compat.cursor", k, False) for k in ("skills", "rules", "agents", "mcps", "hooks")]
+    if QUIET_ROLES & set(a.role):
+        want.append(("features", "active_agent_messages", False))
+
+    old = ""
+    if os.path.exists(cfg):
+        try:
+            old = open(cfg).read()
+            tomllib.loads(old)
+        except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+            die("cannot parse %s: %s" % (cfg, e))
+    lines = old.splitlines()
+    # a root-level dotted key or inline table (cli.x = ..., cli = {...}) would make a second
+    # definition next to the [table] this writes; only lines before the first header are root
+    root_lines = []
+    for l in lines:
+        if re.match(r"^\s*\[", l):
+            break
+        root_lines.append(l)
+    for t, k, _ in want:
+        top = t.split(".")[0]
+        for l in root_lines:
+            if re.match(r"^\s*%s\s*[.=]" % re.escape(top), l):
+                die("%s sets %s at the top level (%s); edit it by hand" % (cfg, top, l.strip()))
+    for t, k, v in want:
+        lines = set_key(lines, t, k, v)
+    new = "\n".join(lines) + "\n"
+    try:
+        parsed = tomllib.loads(new)
+    except tomllib.TOMLDecodeError as e:
+        die("the edited config would not parse (%s); nothing written" % e)
+    for t, k, v in want:
+        if get(parsed, t + "." + k) != v:
+            die("edited config has %s.%s = %r, want %r; nothing written" % (t, k, get(parsed, t + "." + k), v))
+    who = os.environ.get("USER") or str(os.getuid())
+    if new == old:
+        print("%s: already up to date (user %s, roles %s)" % (cfg, who, ",".join(a.role)))
+        return
+    sys.stdout.writelines(difflib.unified_diff(old.splitlines(True), new.splitlines(True), cfg, cfg + " (new)"))
+    if a.dry_run:
+        print("dry run: nothing written")
+        return
+    d = os.path.dirname(cfg) or "."
+    os.makedirs(d, exist_ok=True)
+    if old:
+        with open(cfg + ".bak", "w") as f:
+            f.write(old)
+    tmp = "%s.new.%d" % (cfg, os.getpid())
+    with open(tmp, "w") as f:
+        f.write(new)
+    if os.path.exists(cfg):
+        os.chmod(tmp, os.stat(cfg).st_mode & 0o777)
+    os.replace(tmp, cfg)
+    print("wrote %s (user %s, roles %s)%s" % (cfg, who, ",".join(a.role), "; old copy in config.toml.bak" if old else ""))
+
+main()

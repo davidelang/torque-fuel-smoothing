@@ -5,8 +5,11 @@
 # and this runs AGENT-ARGV for that role, as the user it is called as (the wrapper already
 # switched to project.config coder_user once at start; no sudo here):
 #   Landlock  orch/agent-landlock --role <role>_landlock (executor/tester: coder, reviewer: planner)
-#   program   grok / cursor-agent / agy -> grok_bin_default / cursor_bin / antigravity_bin
+#   program   grok / agy -> grok_bin_default / antigravity_bin (cursor-agent: refused; Cursor
+#             support was removed 2026-12-01)
 #   grok      --model / --reasoning-effort from roles.config when the dispatcher set none;
+#             --no-plan unless given; env GROK_DISABLE_AUTOUPDATER=1, GROK_CURSOR_HOOKS_ENABLED=0,
+#             GROK_CURSOR_SKILLS_ENABLED=0 (2.x names; a value in the environment wins);
 #             context=500k (anything but 256k) -> GROK_HOME = a per-user config home made by
 #             orch/grok-context-home under <sandbox_dir>/grok-home/<current user>/ctx-<tokens>
 #   agy       --add-dir <sandbox_dir>; with --model no --effort (agy refuses it: the model
@@ -52,7 +55,7 @@ sandbox="$(dc_sandbox_dir "$ROOT")"
 prog="${argv[0]##*/}"
 case "$prog" in
   grok) argv[0]="$(dc_cfg grok_bin_default)" ;;
-  cursor-agent) argv[0]="$(dc_cfg cursor_bin)" ;;
+  cursor-agent) dc_die "cursor-agent is not supported (Cursor support was removed); use the grok-build backend" ;;
   agy) argv[0]="$(dc_cfg antigravity_bin)" ;;
 esac
 [[ -x "${argv[0]}" ]] || dc_die "agent program not executable: ${argv[0]} (project.config)"
@@ -64,12 +67,16 @@ envs=(GIT_HOME="$(dc_cfg git_home)" ROLE_KEY="$DC_LANDLOCK" DISPATCH_ROLE="$role
 if [[ "$prog" == grok ]]; then
   model="$(dc_role_cfg "$ROOT" "$role" model)"
   effort="$(dc_role_cfg "$ROOT" "$role" effort)"
-  have_model=0; have_effort=0
+  have_model=0; have_effort=0; have_plan=0
   for a in "${argv[@]}"; do
-    case "$a" in --model|-m) have_model=1 ;; --reasoning-effort|--effort) have_effort=1 ;; esac
+    case "$a" in --model|-m) have_model=1 ;; --reasoning-effort|--effort) have_effort=1 ;; --no-plan) have_plan=1 ;; esac
   done
   [[ $have_model == 0 && -n "$model" ]] && argv+=(--model "$model")
   [[ $have_effort == 0 && -n "$effort" ]] && argv+=(--reasoning-effort "$effort")
+  [[ $have_plan == 0 ]] && argv+=(--no-plan)
+  envs+=(GROK_DISABLE_AUTOUPDATER="${GROK_DISABLE_AUTOUPDATER:-1}"
+    GROK_CURSOR_HOOKS_ENABLED="${GROK_CURSOR_HOOKS_ENABLED:-0}"
+    GROK_CURSOR_SKILLS_ENABLED="${GROK_CURSOR_SKILLS_ENABLED:-0}")
   ctx="$(dc_context_tokens "$(dc_role_cfg "$ROOT" "$role" context)")"
   if [[ -n "$ctx" && "$ctx" != 256000 ]]; then
     gh="$sandbox/grok-home/$run_user/ctx-$ctx"

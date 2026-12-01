@@ -1,29 +1,79 @@
 #!/usr/bin/env bash
-# upgrade-probe: list probes to run (general + protected) and enforce that protected
-# probes never shrink. Exit 1 if protected count < probes/protected/COUNT.
-set -uo pipefail
+# upgrade-probe: list probes to run (general + protected), enforce that protected probes never
+# shrink (exit 1 if their count < probes/protected/COUNT), and check what grok discovers here:
+# `grok inspect --json` in this tree with the launcher env (GROK_CURSOR_HOOKS_ENABLED=0,
+# GROK_CURSOR_SKILLS_ENABLED=0, GROK_DISABLE_AUTOUPDATER=1). It fails (exit 1) when grok or
+# inspect fails, or when Cursor skills/hooks are not disabled by that env. It prints the grok
+# version and channel, project trust, the hooks and skills grok loads and any config warnings.
+# Hooks and project instructions load only in a trusted project: run it as an agent user (whose
+# trust covers the tree) to see the project hooks; as anyone else it only notes the trust.
+set -euo pipefail
 USAGE_LINE="usage: ./tools/upgrade-probe [-h]"
 usage() {
-  cat <<EOF
+  cat <<EOF2
 $USAGE_LINE
 
-List general and protected probes. Exit 1 if protected probes were removed.
+List general and protected probes, check grok inspect in this tree.
+Exit 1 if protected probes were removed or the inspect check fails.
 
 options:
   -h, --help  show this help message and exit
 
 Details: the comment at the top of ./tools/upgrade-probe.
-EOF
+EOF2
 }
 case "${1:-}" in
   -h|--help) usage; exit 0 ;;
-  -[A-Za-z-]*) echo "$USAGE_LINE" >&2; echo "upgrade-probe: error: unrecognized option: $1" >&2; exit 2 ;;
+  "") ;;
+  *) echo "$USAGE_LINE" >&2; echo "upgrade-probe: error: unrecognized argument: $1" >&2; exit 2 ;;
 esac
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-want="$(cat "$here/probes/protected/COUNT" 2>/dev/null || echo 0)"
+rc=0
+want="$(cat "$here/probes/protected/COUNT")"
 have=$(find "$here/probes/protected" -maxdepth 1 -name '*.md' ! -name README.md | wc -l)
 echo "protected probes: $have (minimum $want)"
 for f in "$here"/probes/protected/*.md "$here"/probes/general/*.md; do
-  [ -f "$f" ] && [ "$(basename "$f")" != README.md ] && { echo "== ${f#"$here"/}"; sed -n '1,4p' "$f"; }
+  if [[ -f "$f" && "$(basename "$f")" != README.md ]]; then
+    echo "== ${f#"$here"/}"; sed -n '1,4p' "$f"
+  fi
 done
-[ "$have" -ge "$want" ] || { echo "FAIL: protected probes were removed"; exit 1; }
+if [[ "$have" -lt "$want" ]]; then echo "FAIL: protected probes were removed"; rc=1; fi
+
+echo "== grok inspect (launcher env)"
+if ! command -v grok >/dev/null; then
+  echo "FAIL: grok is not on PATH"; exit 1
+fi
+if ! js="$(cd "$here" && GROK_CURSOR_HOOKS_ENABLED=0 GROK_CURSOR_SKILLS_ENABLED=0 GROK_DISABLE_AUTOUPDATER=1 grok inspect --json)"; then
+  echo "FAIL: grok inspect --json failed in $here"; exit 1
+fi
+python3 - "$js" <<'PY' || rc=1
+import json, sys
+d = json.loads(sys.argv[1])
+bad = []
+print("grok %s channel=%s trusted=%s" % (d.get("grokVersion"), d.get("channel"), d.get("projectTrusted")))
+cells = {(c.get("vendor"), c.get("surface")): c for c in (d.get("externalCompat") or {}).get("cells", [])}
+for s in ("skills", "hooks"):
+    c = cells.get(("cursor", s))
+    if c is None:
+        bad.append("inspect has no externalCompat cell for cursor %s (field renamed? recheck probes/general/launch-env.md)" % s)
+    elif c.get("enabled") is not False or c.get("source") != "env":
+        bad.append("cursor %s: enabled=%s source=%s (want false from env)" % (s, c.get("enabled"), c.get("source")))
+    else:
+        print("cursor %s: off (env)" % s)
+for s in ("rules", "agents", "mcps"):
+    c = cells.get(("cursor", s))
+    if c is not None:
+        print("cursor %s: enabled=%s (%s)" % (s, c.get("enabled"), c.get("source")))
+hooks = d.get("hooks") or []
+print("hooks loaded: %d" % len(hooks))
+if not d.get("projectTrusted"):
+    print("note: project not trusted for this user, so project hooks are not listed; run as an agent user to check them")
+skills = [s.get("name") for s in d.get("skills") or []]
+print("skills: %s" % ", ".join(skills))
+for w in d.get("configWarnings") or []:
+    print("config warning: %s %s (%s)" % (w.get("path"), w.get("kind"), w.get("reason")))
+for b in bad:
+    print("FAIL: " + b)
+sys.exit(1 if bad else 0)
+PY
+exit "$rc"

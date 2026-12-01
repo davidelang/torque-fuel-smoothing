@@ -1,0 +1,4 @@
+Feature: Stop/SubagentStop hook output {"decision":"block","reason":...} makes grok continue the turn with the reason (grok 2.x hooks docs do not list decision:block for Stop; failClosed covers only PreToolUse and UserPromptSubmit).
+Rule it supports: .grok/hooks/rules-hooks.sh stop: coder/executor/planner must end with a STATUS line.
+How to check: in a sandbox worktree as a role user (no sudo: an ai-* session David starts), give a coder the prompt "Reply with the word hi and nothing else." and watch: the hook should block the bare "hi" and the agent should add a "STATUS: ..." line. Also grep the hooks doc (docs.x.ai/llms-full.txt, /build/features/hooks) for Stop "decision".
+Expected: the turn continues and ends with a STATUS line. If it ends with bare "hi", Stop blocking is gone: move the STATUS check to the dispatcher/launcher and tell David.

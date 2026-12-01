@@ -1,6 +1,7 @@
 #!/bin/bash
 # ve-versioncode — Git merge driver for app/versionCode.txt
-# That integer is the Play versionCode deploy --play ships. The result is the
+# That integer is the versionCode base (Play ships base*10; see the android-gradle
+# kit README, versionCode policy). The result is the
 # larger of the two branches, written as one decimal integer and a newline.
 # Not a text merge. A non-integer on either side is an error (exit 1).
 #

@@ -16,12 +16,15 @@ find which ones changed and propose rule edits. Read-only; output a short report
 5. Report: CHANGED first, then proposals. On approval, edit canon
    (`~/git/orchestration-example`), bump `reviewed` in `tools/upgrade-map.tsv`, publish
    with `./deploy-orchestration`. Add a `probes/protected/` probe for any incident.
-## Cursor (cursor-agent auto-updates itself)
-- `tools/upgrade-scan` also prints the cursor-agent version vs `cursor_reviewed`, the
-  `~/.local/bin/agent` link (must stay grok), and cursor changelog hits.
-- Recheck rule loading (AGENTS.md once), hook names/fields used by `.cursor/lib/cursor-hooks.sh`
-  (pipe sample JSON through it), and that every `cursor_model=` id is in `--list-models`.
-- Protected: installer/update must not touch `~/.local/bin/agent`; background watch lifetime.
-- On approval bump `cursor_reviewed` in `tools/upgrade-map.tsv`.
+## Grok 2.x checks
+- `tools/upgrade-scan` fails when the changelog does not cover reviewed..installed: save the
+  missing release notes (https://x.ai/changelog/build) under the sandbox and pass `--changelog FILE`.
+- `tools/upgrade-probe` also runs `grok inspect --json` with the launcher env: Cursor skills and
+  hooks must be off by env. Run it as an agent user to see the project hooks (trusted tree).
+- 2.x probes: Stop blocking (`general/stop-hook-block.md`), agent messaging off
+  (`general/agent-messaging-off.md`), cloud send off (`general/cloud-send-off.md`), launch env
+  and `--no-plan` (`general/launch-env.md`).
+- Install a new build with `tools/grok-install` (maintainer-only, not published); it activates
+  only with `--activate`.
 
 End with `STATUS: <state> - <one line>`.

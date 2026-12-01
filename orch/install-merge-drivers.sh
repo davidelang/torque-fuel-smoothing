@@ -43,8 +43,8 @@ git config merge.ve-englog.driver "./git-merge-drivers/ve-englog %O %A %B %L %P"
 git config merge.ve-special-ours.name "VE special-file keep-ours (TODO, project-facts)"
 git config merge.ve-special-ours.driver "./git-merge-drivers/ve-special-ours %O %A %B %L %P"
 
-# Play versionCode. deploy --play ships this integer. Larger of the two sides.
-git config merge.ve-versioncode.name "Play versionCode: larger integer of the merged branches"
+# versionCode base (deploy --play ships base*10). Larger of the two sides.
+git config merge.ve-versioncode.name "versionCode base: larger integer of the merged branches"
 git config merge.ve-versioncode.driver "./git-merge-drivers/ve-versioncode %O %A %B %L %P"
 
 # manage-configs: @@TOKEN@@ <-> project.config values. required=true: a failing filter fails the git command.

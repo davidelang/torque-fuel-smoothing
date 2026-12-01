@@ -41,8 +41,13 @@ declare -A TOKENS=(
   [git_home]="@@GIT_HOME@@"
   [primary_user]="@@PRIMARY_USER@@"
   [antigravity_bin]="@@ANTIGRAVITY_BIN@@"
-  [cursor_bin]="@@CURSOR_BIN@@"
   [orch_root]="@@ORCH_ROOT@@"
+  # Retired (Cursor removed 2026-12-01), clean direction only: trees whose tracked
+  # project.config.example still has cursor_bin=@@CURSOR_BIN@@ hold the smudged value in the
+  # working copy; without this the file shows as modified once git re-cleans it. Smudge no
+  # longer expands it (filter-apply-config), so a fresh checkout keeps the literal token.
+  # Drop this line when no tree's project.config.example has cursor_bin= any more.
+  [cursor_bin]="@@CURSOR_BIN@@"
 )
 
 # One token for the sandbox directory: sandbox_dir. It is not in TOKENS: a dumb

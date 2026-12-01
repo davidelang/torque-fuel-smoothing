@@ -1,6 +1,6 @@
 # prepare-local-pr: shared procedure (Coder)
 
-Used by the Grok and Cursor `prepare-local-pr` skills; each skill adds only its agent-specific bits.
+Used by the Grok `prepare-local-pr` skill; the skill adds only its agent-specific bits.
 
 **Owner:** the branch's coder session (it did the work and saw the findings). Replaying the branch's own net diff plus David-approved deviations is the one exception to the coder's "never edit code".
 

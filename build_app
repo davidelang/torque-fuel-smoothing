@@ -62,12 +62,23 @@
 #        value is missing after re-exec, nothing is built or committed (no fallback to the
 #        local file). After re-exec: testing-version y/N (only on a branch with a
 #        BRANCH-start tag); then password prompts.
-#     5. Play only, before any gradle work: app/versionCode.txt is set to Play's highest
-#        versionCode plus one (Play is the source of truth, even if the local file is higher)
-#        and committed alone as "versionCode N (play build)" when the file changed. Every
-#        selected build then comes from that commit (or from HEAD if the file was already N).
+#     5. Play only, before any gradle work: app/versionCode.txt holds the versionCode BASE
+#        (policy: store versionCode = base*10 + digit; 0 Play AAB, 1 armeabi-v7a,
+#        2 arm64-v8a, 3 x86_64, 4-9 reserved; the project's gradle file computes them; see
+#        play-publish's docstring and the kit README). The next base comes from
+#        'play-publish --next-base' (Play's highest H, file value F, P = H/10 + 1: F <= P
+#        gives P; a larger F is a pre-policy versionCode: F if above H, else F+1, so 39
+#        with Play at 39 gives base 40, Play 400). Play versionCode base*10 is always above
+#        H. It is committed alone as "versionCode base B, Play B0 (play build)" when the
+#        file changed. Every selected build then comes from that commit (or from HEAD if the
+#        file was already B).
 #        Without --play nothing is changed. If a build fails, a bump commit stays (history is
 #        never rewritten); the next --play queries Play again (gaps are fine for Play).
+#        It then prints the Play release name deploy --play will use (play-publish
+#        --release-name, the one shared format "<versionCode> (<versionName>)"): under 50
+#        characters, with only the branch/tag part of versionName cut when needed (step
+#        count and hash kept). If even
+#        those fixed parts do not fit, it stops before any gradle work (the bump stays).
 #     6. --release-tag only: an annotated tag of that name is created on the commit the builds
 #        will use (the bump commit when --play is selected). Refused when the name is missing,
 #        already exists, is 'builds' or '*/builds', is 'play' or '*/play', ends in '-start', contains '+', or this
@@ -137,7 +148,7 @@ options:
   -h, --help                   show this help message and exit
   -s, --standard               the app's standard build
   -t, --test                   the app's test build
-  -p, --play, --bundle         signed Play AAB (versionCode from Play; needs a terminal for the passwords)
+  -p, --play, --bundle         signed Play AAB (versionCode base from Play, Play code base*10; needs a terminal for the passwords)
   -T, --release-tag NAME       annotated tag on the commit these builds use
   -c, --signing-config FILE    single-user Play signing: key=value file
   -K, --release-keystore V     single-user Play signing: release_keystore
@@ -351,7 +362,7 @@ query_play_upstream_version_code() {
   if [ -z "$pkg" ]; then
     pkg="(from $play_query_aab)"
   fi
-  echo "Play upstream highest versionCode is $UPSTREAM_VERSION_CODE ($pkg); this build will use $((UPSTREAM_VERSION_CODE + 1))."
+  echo "Play upstream highest versionCode is $UPSTREAM_VERSION_CODE ($pkg)."
 }
 
 # Accept a Play upstream versionCode already queried by the invoking user. Dies if the
@@ -1059,7 +1070,7 @@ play_bump_note() {
   local rc=${1:-$?}
   drop_release_tag "$rc"
   if [ "$PLAY_BUMPED" = true ] && [ "$rc" -ne 0 ]; then
-    echo "NOTE: the build failed after versionCode $NEW_VERSION_CODE was committed ($(git rev-parse --short "$BUILT_COMMIT")). That commit stays; the next --play queries Play again for the next versionCode (gaps are fine for Play)." >&2
+    echo "NOTE: the build failed after versionCode base $NEW_VERSION_CODE was committed ($(git rev-parse --short "$BUILT_COMMIT")). That commit stays; the next --play queries Play again for the next versionCode (gaps are fine for Play)." >&2
   fi
 }
 # Refuse a name that git describe would not use as versionName. Nothing is committed.
@@ -1183,12 +1194,24 @@ if [ "$BUILD_PLAY" = true ]; then
     echo "ERROR: UPSTREAM_VERSION_CODE is not an integer (got '$UPSTREAM_VERSION_CODE'). Nothing built or committed." >&2
     exit 1
   else
-    echo "Using Play upstream versionCode $UPSTREAM_VERSION_CODE (queried before re-exec${BUILD_APP_INVOKER:+ as $BUILD_APP_INVOKER}); this build will use $((UPSTREAM_VERSION_CODE + 1))."
+    echo "Using Play upstream versionCode $UPSTREAM_VERSION_CODE (queried before re-exec${BUILD_APP_INVOKER:+ as $BUILD_APP_INVOKER})."
   fi
-  NEW_VERSION_CODE=$((UPSTREAM_VERSION_CODE + 1))
-  if [ "$OLD_VERSION_CODE" -gt "$NEW_VERSION_CODE" ]; then
-    echo "NOTE: local app/versionCode.txt is $OLD_VERSION_CODE, higher than Play upstream $UPSTREAM_VERSION_CODE; using Play as truth ($NEW_VERSION_CODE)."
+  # versionCode policy: the file holds the base; Play gets base*10. One rule, in play-publish.
+  if [ ! -x "$_BA_DIR/play-publish" ]; then
+    echo "ERROR: $_BA_DIR/play-publish missing (ships with the android-gradle build type; it computes the next versionCode base). Nothing built or committed." >&2
+    exit 1
   fi
+  _nb_out=$("$_BA_DIR/play-publish" --next-base --play-max "$UPSTREAM_VERSION_CODE" --file-base "$OLD_VERSION_CODE") || {
+    echo "ERROR: play-publish --next-base failed (see above). Nothing built or committed." >&2
+    exit 1
+  }
+  if ! [[ "$_nb_out" =~ ^next-base\ ([0-9]+)\ play-code\ ([0-9]+)$ ]]; then
+    echo "ERROR: play-publish --next-base printed '$_nb_out', not 'next-base B play-code C'. Nothing built or committed." >&2
+    exit 1
+  fi
+  NEW_VERSION_CODE="${BASH_REMATCH[1]}"      # the base, written to app/versionCode.txt
+  PLAY_VERSION_CODE="${BASH_REMATCH[2]}"     # base*10: the Play bundle's versionCode
+  echo "versionCode base $NEW_VERSION_CODE (app/versionCode.txt was $OLD_VERSION_CODE); Play versionCode $PLAY_VERSION_CODE (Play highest $UPSTREAM_VERSION_CODE)."
 
   # Passwords live only in this process's environment and gradle's; never on a command line or disk.
   # Both are checked here the way the signer uses them (KeyStore load with the store password,
@@ -1260,12 +1283,12 @@ JSH
 
   # versionCode from Play, before any gradle work (header, step 5): every build comes from it.
   if [ "$OLD_VERSION_CODE" -eq "$NEW_VERSION_CODE" ]; then
-    echo "app/versionCode.txt is already $NEW_VERSION_CODE; no bump commit."
+    echo "app/versionCode.txt is already base $NEW_VERSION_CODE; no bump commit."
     BUILT_COMMIT=$(git rev-parse HEAD) || exit 1
   else
     printf '%s\n' "$NEW_VERSION_CODE" > app/versionCode.txt
-    git commit -q --only -m "versionCode $NEW_VERSION_CODE (play build)" -- app/versionCode.txt || {
-      echo "ERROR: could not commit app/versionCode.txt ($NEW_VERSION_CODE)." >&2
+    git commit -q --only -m "versionCode base $NEW_VERSION_CODE, Play $PLAY_VERSION_CODE (play build)" -- app/versionCode.txt || {
+      echo "ERROR: could not commit app/versionCode.txt (base $NEW_VERSION_CODE)." >&2
       exit 1
     }
     BUILT_COMMIT=$(git rev-parse HEAD) || exit 1
@@ -1284,10 +1307,29 @@ if [ "$BUILD_PLAY" = true ]; then
     VERSION_DESC=$(git describe --always --exclude '*+*') || exit 1
   fi
   if [ "$PLAY_BUMPED" = true ]; then
-    echo "versionCode $OLD_VERSION_CODE -> $NEW_VERSION_CODE, committed $(git rev-parse --short HEAD); every build comes from it (versionName $VERSION_DESC)"
+    echo "versionCode base $OLD_VERSION_CODE -> $NEW_VERSION_CODE (Play $PLAY_VERSION_CODE), committed $(git rev-parse --short HEAD); every build comes from it (versionName $VERSION_DESC)"
   else
-    echo "versionCode $NEW_VERSION_CODE (already in app/versionCode.txt, no bump commit); every build comes from $(git rev-parse --short HEAD) (versionName $VERSION_DESC)"
+    echo "versionCode base $NEW_VERSION_CODE (Play $PLAY_VERSION_CODE; already in app/versionCode.txt, no bump commit); every build comes from $(git rev-parse --short HEAD) (versionName $VERSION_DESC)"
   fi
+  # The Play release name deploy --play will use, from the one format in play-publish
+  # (--release-name, no Play call): "<versionCode> (<versionName>)". Play keeps release names
+  # under 50 characters; a longer name has only its branch/tag part cut (step count and
+  # hash kept). If even those fixed parts do not fit, stop here, before any gradle work.
+  if [ ! -x "$_BA_DIR/play-publish" ]; then
+    echo "ERROR: $_BA_DIR/play-publish missing (ships with the android-gradle build type; it formats the Play release name)." >&2
+    exit 1
+  fi
+  _rn_out=$("$_BA_DIR/play-publish" --release-name --version-code "$PLAY_VERSION_CODE" \
+    --version-name "$VERSION_DESC") || {
+    echo "ERROR: no Play release name fits for versionName '$VERSION_DESC' (see above). Nothing built." >&2
+    exit 1
+  }
+  if ! [[ "$_rn_out" =~ ^release-name\ (.+)$ ]]; then
+    echo "ERROR: play-publish --release-name printed '$_rn_out', not 'release-name NAME'. Nothing built." >&2
+    exit 1
+  fi
+  PLAY_RELEASE_NAME="${BASH_REMATCH[1]}"
+  echo "Play release name: $PLAY_RELEASE_NAME (${#PLAY_RELEASE_NAME} characters)"
 fi
 
 # Homes under this worktree. orch_root is read/seed only (keystore copy).
@@ -1609,14 +1651,15 @@ os.execvp(sys.argv[1], sys.argv[1:])
   fi
   publish_deliverables "$AAB"
   # Record the bundle for deploy --play (app/build/outputs/build_app/play.json).
-  (umask "$BUILD_UMASK"; "$_BA_INFO" stamp-play "$AAB" "$NEW_VERSION_CODE") || exit 1
-  version_code="$NEW_VERSION_CODE"
+  (umask "$BUILD_UMASK"; "$_BA_INFO" stamp-play "$AAB" "$PLAY_VERSION_CODE") || exit 1
+  version_code="$PLAY_VERSION_CODE"
   PLAY_SUMMARY="Play bundle ready for upload:
   Path:        $(pwd)/$AAB
   File SHA256: $(sha256sum "$AAB" | cut -d' ' -f1)
   Signed by:   SHA256 $aab_sha256 (upload key)
   versionName: $VERSION_DESC
-  versionCode: $version_code
+  versionCode: $version_code (base $NEW_VERSION_CODE)
+  Play release name: $PLAY_RELEASE_NAME
   Commit:      $BUILT_COMMIT"
   echo "=== play build OK ==="
 }

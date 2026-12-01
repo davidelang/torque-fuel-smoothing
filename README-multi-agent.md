@@ -109,14 +109,13 @@ After Master merge is complete, from orchestration root:
 **Plan Mode "Safe-List":**
 While in Plan Mode, the `run_shell_command` tool is restricted to a hardcoded "Safe List" of binaries (e.g., `cat`, `grep`, `awk`, `python3`, `git`). Commands NOT on this list, including `jq`, are blocked with a "Execution of scripts is blocked" error, even if whitelisted in policies.
 
-## Cursor (cursor-agent)
-`./run-cursor[-coder|-planner|-master|-orchestrator]` launch cursor-agent (`~/git/cursor/bin/cursor-agent`,
-`cursor_bin=` in project.config) as the same ai-* users under agent-landlock, with
-`--workspace --trust --sandbox disabled` and the model from roles.config `cursor_model=`.
-The role card arrives through `.cursor/hooks.json` (sessionStart); role write limits, facts and
-STATUS line run through `.cursor/lib/cursor-hooks.sh`. One-time login per user:
-`sudo -u <ai-user> -H env NO_OPEN_BROWSER=1 ~/git/cursor/bin/cursor-agent login`.
-Never run cursor.com/install: it replaces `~/.local/bin/agent` (grok).
+## Per-user grok settings (orch/agent-user-config)
+Grok reads `[skills] disabled`, `[cli] auto_update`, `[compat.cursor]` and
+`[features] active_agent_messages` only from user config. Run `orch/agent-user-config` once per
+agent user, as that user with its own HOME, naming each role it runs (for example
+`--role planner --role reviewer` for the planning user). It copies the skills list from
+`.grok/config.toml`, turns auto-update and the Cursor scans off, and turns agent messaging off
+when a role is planner or orchestrator. `--dry-run` shows the change first.
 
 ## Headless dispatcher (run-script-grok-*, run-script-antigravity-*)
 `./run-script-antigravity-coder|-reviewer|-tester` are the same with Antigravity (agy); untested, see `docs/dispatch-wrappers.md`.

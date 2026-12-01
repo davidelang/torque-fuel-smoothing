@@ -31,12 +31,20 @@
 #     -l, --launch Start the app's launcher activity after a successful install.
 #     -p, --play   Upload the Play bundle the last ./build_app --play recorded and release it to
 #                  Internal testing and alpha (closed testing) in one commit, sent for review.
-#                  Refused when the bundle is missing, not from HEAD, changed since the build, or
-#                  its versionCode is already on Play. Needs play_service_account_json= in
+#                  Refused when the bundle is missing, not from HEAD, changed since the build,
+#                  its versionCode is already on Play or not above Play's highest, or it does not
+#                  end in 0 (versionCode policy: app/versionCode.txt is the base; store code =
+#                  base*10 + digit, 0 Play AAB, 1 armeabi-v7a, 2 arm64-v8a, 3 x86_64, 4-9
+#                  reserved; see play-publish and the kit README). Needs play_service_account_json= in
 #                  project.config. No adb, devices, or gradle flags. Notes are finalized before
 #                  any Play auth. After a successful Play edit commit, the local play tag
 #                  (play / <branch>/play; lightweight, never pushed) moves to the bundle's build
 #                  commit, like the deployed tag after a device install.
+#                  The Play release name is "<versionCode> (<versionName>)" (the describe's
+#                  -g<hash> names the commit; a versionName without one is an exact tag), kept
+#                  under 50 characters (Play's limit): when longer, only the branch/tag part
+#                  of versionName is cut and marked "~" (step count and hash kept), before
+#                  any Play call; play-publish --release-name, also used by build_app --play.
 #     -n, --dry-run
 #                  With --play: finalize the notes, then read the tracks with a short-lived
 #                  edit and delete it. Nothing is uploaded or committed; the play tag is not moved.

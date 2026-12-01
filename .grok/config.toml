@@ -1,5 +1,5 @@
 # Project Grok config (tracked; published by deploy-orchestration via rules.manifest).
-# Role write limits are the Grok sandbox profile (cursor: agent-landlock) and ROLE_KEY hooks in .grok/hooks/.
+# Role write limits are the Grok sandbox profile and ROLE_KEY hooks in .grok/hooks/.
 # Launchers pass --always-approve. These deny rules and the hooks still apply.
 # Do not turn the project hooks off in /hooks. Since grok 1.0.75 that disable is per repository and drops the write guard here.
 # deny > ask > allow across all scopes. Agents commit only through the project-facts.md Commit line.

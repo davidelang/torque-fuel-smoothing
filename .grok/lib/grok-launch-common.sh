@@ -1,11 +1,9 @@
-# grok-launch-common.sh — shared machinery for run-grok*, run-cursor* and run-antigravity* (no project law).
+# grok-launch-common.sh — shared machinery for run-grok* and run-antigravity* (no project law).
 # Install at: <repo>/.grok/lib/grok-launch-common.sh
 # Thin wrappers set GROK_LAUNCHER_DIR + ROLE_KEY, then source this and call
-# grok_launch_main "$@" (grok), cursor_launch_main "$@" (cursor-agent; see
-# .cursor/lib/cursor-launch-common.sh), or antigravity_launch_main "$@" (agy).
+# grok_launch_main "$@" (grok) or antigravity_launch_main "$@" (agy).
 #
-# Rules: AGENTS.md (auto-loaded) + roles/<ROLE_KEY>.md (grok: --rules; cursor: sessionStart
-# hook in .cursor/hooks.json); settings in roles.config (cursor: cursor_model=)
+# Rules: AGENTS.md (auto-loaded) + roles/<ROLE_KEY>.md (grok: --rules); settings in roles.config
 # Wiring: project.config (users, sandbox_dir, optional *_model)
 #
 # shellcheck shell=bash
@@ -18,7 +16,7 @@
 # role 997. AGENT_OOM_SCORE_ADJ overrides. A process may raise its own
 # score; only CAP_SYS_RESOURCE can lower it.
 # *_MEMORY_MAX: 0 disables the cap. Unset grok coder is 0 (the build shares
-# this cgroup); unset cursor coder is 8G; every other role is 4G.
+# this cgroup); unset antigravity coder/master is 8G; every other role is 4G.
 
 agent_oom_default() {
   case "$ROLE_KEY" in
@@ -80,14 +78,6 @@ grok_memory_max() {
     def=0
   fi
   agent_memory_max GROK_MEMORY_MAX "$def"
-}
-
-cursor_memory_max() {
-  local def=4G
-  if [[ "${ROLE_KEY:-}" == coder ]]; then
-    def=8G
-  fi
-  agent_memory_max CURSOR_MEMORY_MAX "$def"
 }
 
 antigravity_memory_max() {
@@ -194,7 +184,7 @@ _expand_path() {
   fi
   printf '%s' "$p"
 }
-# Binaries: grok_bin_default / cursor_bin, checked when that agent launches.
+# Binaries: grok_bin_default / antigravity_bin, checked when that agent launches.
 # Shared host-clone root (absolute) for third_party / landlock.
 GIT_HOME="$(need_cfg git_home)"
 GIT_HOME="$(_expand_path "$GIT_HOME")"
@@ -387,7 +377,7 @@ launch_grok_with_prompt() {
   # GROK_SANDBOX=workspace|strict|read-only|off  → pass --sandbox to grok (Grok 1.0 OS sandbox).
   # GROK_WORKTREE=1|true|name  → pass --worktree[=name] (interactive only; headless -p ignores).
   # Also pass any args after "--" on the launcher (EXTRA_ARGS).
-  # Does NOT enable native plan mode or personas.
+  # Does NOT enable native plan mode or personas (--no-plan below turns it off).
   #
   # Grok 4.6 / Build 1.0: workflows and subagents default ON in the product.
   # Planner: force both off unless already set (GROK_SUBAGENTS=1 / GROK_WORKFLOWS=1 to override).
@@ -411,6 +401,38 @@ launch_grok_with_prompt() {
   if [[ -n "${GROK_WORKFLOWS:-}" ]]; then
     grok_role_env+=(GROK_WORKFLOWS="${GROK_WORKFLOWS}")
     echo "GROK_WORKFLOWS=${GROK_WORKFLOWS}"
+  fi
+  # Grok 2.x prep. Names checked against the 2.x docs (docs.x.ai CLI reference and
+  # environment variables) and present in grok 1.0.98, so no version gate.
+  #   GROK_DISABLE_AUTOUPDATER=1   every role: the binary changes only through tools/grok-install
+  #   GROK_CURSOR_HOOKS_ENABLED=0  every role: ignore .cursor/hooks.json and ~/.cursor leftovers
+  #   GROK_CURSOR_SKILLS_ENABLED=0 every role: ignore .cursor/skills leftovers
+  #   GROK_ACTIVE_AGENT_MESSAGES=0 planner (subagents are off; nothing to message) and
+  #                                orchestrator (work goes through tickets, not in-session messages).
+  #                                Coder, master and primary keep the 2.x default (on): a coder's
+  #                                subagents after an approved execute may tell each other about renames.
+  # Each is a default: a value already in the environment wins.
+  case "$ROLE_KEY" in
+    planner|orchestrator)
+      : "${GROK_ACTIVE_AGENT_MESSAGES:=0}"
+      ;;
+  esac
+  : "${GROK_DISABLE_AUTOUPDATER:=1}"
+  : "${GROK_CURSOR_HOOKS_ENABLED:=0}"
+  : "${GROK_CURSOR_SKILLS_ENABLED:=0}"
+  local v
+  for v in GROK_ACTIVE_AGENT_MESSAGES GROK_DISABLE_AUTOUPDATER GROK_CURSOR_HOOKS_ENABLED GROK_CURSOR_SKILLS_ENABLED; do
+    if [[ -n "${!v:-}" ]]; then
+      grok_role_env+=("$v=${!v}")
+      echo "$v=${!v}"
+    fi
+  done
+  # Native plan mode stays off for every role (2.x lets the agent enter it without a
+  # prompt; our planner/execute flow is the plan). GROK_NO_PLAN=0 drops the flag.
+  local grok_plan_args=()
+  if [[ "${GROK_NO_PLAN:-1}" != 0 ]]; then
+    grok_plan_args+=(--no-plan)
+    echo "Native plan mode: off (--no-plan)"
   fi
   # User-scope [ui] permission_mode (always-approve on this host) must not
   # override VE-wins “launchers stay ask”. CLI wins. GROK_PERMISSION_MODE overrides.
@@ -484,6 +506,7 @@ launch_grok_with_prompt() {
       ${TODO_GATE_FLAGS[@]+"${TODO_GATE_FLAGS[@]}"} \
       --no-alt-screen \
       --minimal \
+      ${grok_plan_args[@]+"${grok_plan_args[@]}"} \
       --permission-mode "${grok_permission_mode}" \
       ${grok_always_approve_args[@]+"${grok_always_approve_args[@]}"} \
       ${grok_effort_args[@]+"${grok_effort_args[@]}"} \
@@ -496,63 +519,9 @@ grok_launch_main() {
   launch_grok_with_prompt "$PROMPT"
 }
 
-# ---- cursor-agent ---------------------------------------------------------
-# Same users, Landlock, env and roles.config as grok. Differences:
-#   model   roles.config cursor_model= (CURSOR_FORCE_MODEL / FORCE_MODEL override)
-#   card    injected by the sessionStart hook (.cursor/hooks.json) from ROLE_KEY
-#   flags   --workspace <worktree> --trust --sandbox disabled (agent-landlock is the boundary)
-launch_cursor_with_prompt() {
-  local prompt="$1"
-  local run_user
-  run_user="$(resolve_run_user)"
-  CURSOR_BIN="$(need_cfg cursor_bin)"
-  CURSOR_BIN="$(_expand_path "$CURSOR_BIN")"
-  if [[ ! -x "$CURSOR_BIN" ]]; then
-    echo "ERROR: cursor-agent not found or not executable: $CURSOR_BIN" >&2
-    echo "Set cursor_bin in project.config" >&2
-    exit 1
-  fi
-  local model="${CURSOR_FORCE_MODEL:-${FORCE_MODEL:-$(role_cfg cursor_model)}}"
-  local model_args=()
-  [[ -n "$model" ]] && model_args=(--model "$model")
-  echo "Launching cursor-agent role=$ROLE_KEY root=$SCRIPT_DIR"
-  echo "cursor-agent binary: $CURSOR_BIN"
-  echo "Sandbox: $SANDBOX_DIR"
-  echo "Running as: $run_user"
-  echo "Model: ${model:-<cursor default>}"
-  echo "Role card (sessionStart hook): $ROLE_CARD"
-  echo "First run as $run_user: sudo -u $run_user -H env NO_OPEN_BROWSER=1 $CURSOR_BIN login"
-  build_landlock_args "$run_user"
-  local mem_max
-  mem_max="$(cursor_memory_max)"
-  # shellcheck disable=SC2086
-  start_role_process "$mem_max" sudo -u "$run_user" -- env \
-    ${ANDROID_SHARED:+ANDROID_USER_HOME="$ANDROID_SHARED"} \
-    ${ORCH_ROOT:+ORCH_ROOT="$ORCH_ROOT"} \
-    ${GRADLE_USER_HOME:+GRADLE_USER_HOME="$GRADLE_USER_HOME"} \
-    GROK_PROMPT_ROOT="$SCRIPT_DIR" \
-    ROLE_KEY="$ROLE_KEY" \
-    CHANNEL_AGENT=cursor \
-    GIT_HOME="$GIT_HOME" \
-    bash -c "$(role_exec_bash "$LAUNCH_UMASK")" bash \
-      ${LANDLOCK_ARGS[@]+"${LANDLOCK_ARGS[@]}"} \
-      "$CURSOR_BIN" \
-      --workspace "$SCRIPT_DIR" \
-      --trust \
-      --sandbox disabled \
-      ${model_args[@]+"${model_args[@]}"} \
-      ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} \
-      "$prompt"
-}
-
-cursor_launch_main() {
-  prepare_prompt "$@"
-  launch_cursor_with_prompt "$PROMPT"
-}
-
 # ---- antigravity (agy) ----------------------------------------------------
 # Same users, Landlock (incl. ~/.gemini/antigravity-cli + /dev/ptmx,/dev/pts/*),
-# env and roles.config as grok/cursor. Differences:
+# env and roles.config as grok. Differences:
 #   model   ANTIGRAVITY_FORCE_MODEL / FORCE_MODEL / ANTIGRAVITY_<ROLE>_MODEL / roles.config antigravity_model=
 #   card    passed via -i "<role card>\n\nLaw: AGENTS.md ..." (agy has no --rules flag)
 #   flags   --add-dir "$SANDBOX_DIR"; CHANNEL_AGENT=agy

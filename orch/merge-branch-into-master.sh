@@ -8,7 +8,7 @@
 #     name is a symlink. Index updates use the blob path, never mode 100644
 #     on the symlink.
 #   TODO.md / project-facts.md — merge=ve-special-ours; restore_special enforces master.
-#   app/versionCode.txt — Play versionCode (deploy --play). Larger integer of the
+#   app/versionCode.txt — versionCode base (deploy --play ships base*10). Larger integer of the
 #     two branches. The fast-forward path and a one-sided edit do not run the
 #     merge driver, so versioncode_take_max enforces it after every successful path.
 #
@@ -199,7 +199,7 @@ write_merge_head() {
   printf '%s\n' "$(git rev-parse "$BRANCH")" > "$(git rev-parse --git-path MERGE_HEAD)"
 }
 
-# app/versionCode.txt is the integer deploy --play ships. Keep the larger of the
+# app/versionCode.txt is the versionCode base (deploy --play ships base*10). Keep the larger of the
 # two branch tips. One-sided edits and the fast-forward path never call the
 # merge driver, so this runs after every successful merge path. No such file on
 # either tip: nothing to do (this host has no Play version).

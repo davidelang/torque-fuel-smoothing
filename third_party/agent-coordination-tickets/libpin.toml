@@ -1,8 +1,8 @@
 name = "agent-coordination-tickets"
 git_https = "https://github.com/davidelang/agent-coordination-tickets.git"
 git_ssh = "git@github.com:davidelang/agent-coordination-tickets.git"
-git_sha = "6af05d538ff48761b3edd4def13ca117cfe1779a"
-git_describe = "6af05d5"
+git_sha = "074b4a42d4df7d21d2af23e04ffe45acd83d0093"
+git_describe = "074b4a4"
 track_branch = "master"
 reproducible = true
 build_time = "minutes"
@@ -26,14 +26,9 @@ from = "src/dispatch/backends/antigravity.sh"
 sha256 = "75465c6c508d8fd0bdcd087a5fa1d3b3f72f64868f7d13febbd8030d337c4e6d"
 
 [[artifact]]
-path = "artifact/dispatch/backends/cursor.sh"
-from = "src/dispatch/backends/cursor.sh"
-sha256 = "78c5d8dd4c84a6ae984373dc84ccab59c5597b4796d446bfe11d93ca8949ceca"
-
-[[artifact]]
 path = "artifact/dispatch/backends/grok-build.sh"
 from = "src/dispatch/backends/grok-build.sh"
-sha256 = "d81b661d191b401ac318718d79fa0643cf369ed691bc5d277e01b3af744569ed"
+sha256 = "3e4a6b213b6222260f4bfe993018c2719c1dcc7dc8212617dcd45006e1506ed0"
 
 [[artifact]]
 path = "artifact/dispatch/backends/grokbot-webhook.sh"
@@ -43,7 +38,7 @@ sha256 = "8ea9ac0a98993326f3aa11f25cc4977233dd2c25b4f3173bfe58735f62276ade"
 [[artifact]]
 path = "artifact/dispatch/dispatch"
 from = "src/dispatch/dispatch"
-sha256 = "89bc41fa965617a8cc00ceb7f3af9995db6de42efc6917f8893c7130fa6bc1e1"
+sha256 = "cbd467997ba5156dff27f617c54a75958ae03df68f6a7b0787def066274c1821"
 
 [[artifact]]
 path = "artifact/dispatch/hooks/direct"

@@ -1,5 +1,7 @@
 # shellcheck shell=bash
-# Backend: Grok Build headless (grok 1.0.92 flags).
+# Backend: Grok Build headless. Flags checked against grok 2.0.7 --help
+# (unified-alpha); run live with grok 1.0.92. --no-plan: plans stay in the
+# sandbox, so the agent may not enter native plan mode.
 # In:  B_PROMPT_FILE B_RULES_FILE B_WORKTREE B_MODEL B_EFFORT B_MAX_TURNS
 #      B_ACCESS B_AGENT_BIN B_JOB_DIR B_ROLE
 # Out: BACKEND_ARGV
@@ -17,6 +19,7 @@ backend_argv() {
     --permission-mode auto
     --no-subagents
     --no-alt-screen
+    --no-plan
     --max-turns "${B_MAX_TURNS:-80}"
   )
   [[ -n "${B_MODEL:-}" ]] && BACKEND_ARGV+=(--model "$B_MODEL")

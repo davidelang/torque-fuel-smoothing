@@ -26,7 +26,6 @@ law roles/*.md
 law docs/rules/*.md
 law docs/facts/translations.md
 law .grok/skills/*/SKILL.md
-law .cursor/skills/*/SKILL.md
 law .agents/skills/*/SKILL.md
 
 shared rules.manifest
@@ -53,15 +52,8 @@ shared run-script-grok-tester
 shared .grok/lib/grok-dispatch-common.sh
 shared orch/dispatch-launch-hook
 shared orch/grok-context-home
+shared orch/agent-user-config
 shared docs/dispatch-wrappers.md
-shared run-cursor
-shared run-cursor-coder
-shared run-cursor-master
-shared run-cursor-orchestrator
-shared run-cursor-planner
-shared .cursor/lib/*
-shared .cursor/hooks.json
-shared .cursor/cli.json
 shared orch/exec-preflight
 shared orch/append-to-engineering-log
 shared orch/todo-append
@@ -180,6 +172,26 @@ purge publish-release-tag.sh
 purge publish-revert-grok-launch.sh
 purge fix-ve-git-shared.sh
 purge fix-multiuser-git-hosts.sh
+# Cursor (cursor-agent) support removed 2026-12-01: grok 2.x replaces it. Purged from every
+# tree, including stale extras (tools/test-cursor-channel-watch, tools/gen-cursor-skill and the
+# ios-hybrid .cursor skill some project roots still track).
+purge .cursor/**
+purge run-cursor
+purge run-cursor-*
+purge tools/gen-cursor-skill
+purge tools/test-cursor-channel-watch
+purge build-examples/ios-hybrid/.cursor/**
+purge probes/general/cursor-hook-fields.md
+purge probes/general/cursor-models.md
+purge probes/general/cursor-rule-loading.md
+purge probes/general/cursor-sandbox.md
+# The tickets pin dropped its cursor backend at 074b4a4 (upstream d1c372b). Publish does not
+# delete a file that left a shared glob (artifact/dispatch/**), so purge it explicitly.
+purge third_party/agent-coordination-tickets/artifact/dispatch/backends/cursor.sh
+# The two Cursor protected probes, retired by David 2026-12-01 (Cursor removed; the installer
+# no longer runs and the channel watch is handled); probes/protected/COUNT lowered to 1.
+purge probes/protected/20261013-cursor-background-watch-dies.md
+purge probes/protected/20261013-cursor-installer-deletes-agent-link.md
 retired .grok/prompts/**
 retired .grok/hooks/plan-mode-hard-stops.js
 retired .grok/hooks/stop-completeness-gate.json

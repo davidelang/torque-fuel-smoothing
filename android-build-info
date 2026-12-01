@@ -23,7 +23,7 @@ applicationId, versionName). Nothing comes from project.config, no app id is har
   select standard|test       for deploy: check the stamp against HEAD, the files and (test) the
                              standard stamp, then print 'app <apk>' / 'instr <apk> <id>' lines
   stamp-play AAB VERSIONCODE after build_app --play: record the signed bundle (commit, path,
-                             sha256, versionCode) in app/build/outputs/build_app/play.json
+                             sha256, Play versionCode = base*10) in app/build/outputs/build_app/play.json
   select play                for deploy --play: check that stamp against HEAD and the file, then
                              print 'bundle <aab> <versionCode> <commit>'
   unit-report DIR GRADLE_RC TASK...

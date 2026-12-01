@@ -3,9 +3,6 @@
 #   pretool (PreToolUse)       ROLE_KEY write guard and project-facts
 #                              injection (only when the file hash changed this session).
 #   stop    (Stop/SubagentStop) require a final STATUS line for coder/executor/planner.
-#   facts   project-facts injection only (cursor shim: postToolUse additional_context).
-# RULES_NO_FACTS=1 makes pretool skip the injection (cursor runs it as 'facts').
-# Cursor drives this script through .cursor/lib/cursor-hooks.sh (field translation).
 # No-op when ROLE_KEY is unset or primary (David's own sessions). For role sessions a missing
 # input (jq, GROK_PROMPT_ROOT, session id, project.config sandbox_dir) is an ERROR: pretool
 # denies and stop blocks with the reason, so it is never silent.
@@ -32,7 +29,7 @@ command -v jq >/dev/null 2>&1 || hook_error "jq not installed"
 j() { printf '%s' "$in" | jq -r "$1" 2>/dev/null; }
 root="${GROK_PROMPT_ROOT:-}"
 [[ -n "$root" && -d "$root" ]] || hook_error "GROK_PROMPT_ROOT unset (start agents with the run-* launchers)"
-sid="$(j '.sessionId // empty')"  # cursor-hooks.sh passes its conversation_id here
+sid="$(j '.sessionId // empty')"
 [[ -n "$sid" ]] || hook_error "hook input has no sessionId"
 
 sandbox_dir() {  # sets sb
@@ -94,11 +91,7 @@ pretool)
     fi
     [[ $is_build == 1 ]] && deny "role $role does not build (AGENTS.md)" ;;
   esac
-  [[ "${RULES_NO_FACTS:-0}" == 1 ]] && exit 0
   inject_facts PreToolUse
-  exit 0 ;;
-facts)
-  inject_facts PostToolUse
   exit 0 ;;
 stop)
   case "$role" in coder|executor|planner) ;; *) exit 0 ;; esac

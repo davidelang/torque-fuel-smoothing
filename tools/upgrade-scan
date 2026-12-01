@@ -1,51 +1,65 @@
 #!/usr/bin/env bash
 # upgrade-scan: show what changed in grok since the rules were last reviewed.
-# Prints installed version, the last reviewed version (tools/upgrade-map.tsv), and
-# changelog lines mentioning the features in tools/upgrade-map.tsv.
-set -uo pipefail
-USAGE_LINE="usage: ./tools/upgrade-scan [-h]"
+# Prints the installed version, the last reviewed version (tools/upgrade-map.tsv "reviewed" row)
+# and, for each keyword row in tools/upgrade-map.tsv, how often the changelog mentions it.
+# The changelog is ~/.grok/CHANGELOG.md unless --changelog FILE names another (for example the
+# release notes from https://x.ai/changelog/build saved into the sandbox). Its "# X.Y.Z" headings
+# must cover reviewed..installed: the newest heading is the installed version and the oldest is
+# at or below the reviewed one. Otherwise this fails (exit 1) and names the gap, so a scan never
+# looks clean only because the notes were missing. Any other failure (no grok, unreadable map)
+# also exits 1.
+set -euo pipefail
+USAGE_LINE="usage: ./tools/upgrade-scan [-h] [--changelog FILE]"
 usage() {
-  cat <<EOF
+  cat <<EOF2
 $USAGE_LINE
 
-Show installed and reviewed versions and changelog lines for tools/upgrade-map.tsv.
+Show installed and reviewed grok versions and changelog hits for tools/upgrade-map.tsv.
+Fails when the changelog does not cover reviewed..installed.
 
 options:
-  -h, --help  show this help message and exit
+  -h, --help        show this help message and exit
+  --changelog FILE  release notes to scan (default ~/.grok/CHANGELOG.md)
 
 Details: the comment at the top of ./tools/upgrade-scan.
-EOF
+EOF2
 }
-case "${1:-}" in
-  -h|--help) usage; exit 0 ;;
-  -[A-Za-z-]*) echo "$USAGE_LINE" >&2; echo "upgrade-scan: error: unrecognized option: $1" >&2; exit 2 ;;
-esac
+cl="$HOME/.grok/CHANGELOG.md"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --changelog)
+      [[ $# -ge 2 ]] || { echo "$USAGE_LINE" >&2; echo "upgrade-scan: error: --changelog needs FILE" >&2; exit 2; }
+      cl="$2"; shift 2 ;;
+    *) echo "$USAGE_LINE" >&2; echo "upgrade-scan: error: unrecognized argument: $1" >&2; exit 2 ;;
+  esac
+done
+die() { echo "upgrade-scan: FAIL: $*" >&2; exit 1; }
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 map="$here/tools/upgrade-map.tsv"
-ver="$(grok --version 2>/dev/null | head -1 || echo unknown)"
-echo "installed: $ver"
-echo "reviewed:  $(awk -F'\t' '$1=="reviewed"{print $2}' "$map")"
-cl=""
-for c in "$HOME/.grok/CHANGELOG.md" "$HOME/.grok/changelog.md"; do [ -f "$c" ] && cl="$c" && break; done
-[ -z "$cl" ] && { echo "no local changelog; read the upstream release notes"; exit 0; }
-awk -F'\t' '$1!="reviewed" && $1!="cursor_reviewed" && $1!~/^#/ && $1!~/^cursor:/ && NF>=2 {print $1"\t"$2}' "$map" | while IFS=$'\t' read -r kw probe; do
-  n=$(grep -ci -- "$kw" "$cl" || true)
-  [ "$n" -gt 0 ] && echo "changelog mentions '$kw' ($n) -> recheck probes/$probe"
-done
+[[ -f "$map" ]] || die "missing $map"
+command -v grok >/dev/null || die "grok is not on PATH"
+verline="$(grok --version)" || die "grok --version failed"
+ver="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' <<<"$verline" | head -1)" || die "no X.Y.Z in: $verline"
+reviewed="$(awk -F'\t' '$1=="reviewed"{print $2}' "$map")"
+[[ -n "$reviewed" ]] || die "no reviewed row in $map"
+echo "installed: $verline"
+echo "reviewed:  $reviewed"
 
-# ---- cursor-agent ----
-cbin="${CURSOR_BIN:-$HOME/git/cursor/bin/cursor-agent}"
-if [ -x "$cbin" ]; then
-  echo "cursor-agent installed: $("$cbin" --version 2>/dev/null | head -1)  reviewed: $(awk -F'\t' '$1=="cursor_reviewed"{print $2}' "$map")"
-  echo "agent link: $(readlink "$HOME/.local/bin/agent" 2>/dev/null || echo none)  (must stay the grok link)"
-  ccl="$(curl -fsS --max-time 20 https://cursor.com/docs/cli/changelog.md 2>/dev/null || true)"
-  if [ -n "$ccl" ]; then
-    awk -F'\t' '$1~/^cursor:/{sub(/^cursor:/,"",$1); print $1"\t"$2}' "$map" | while IFS=$'\t' read -r kw probe; do
-      n=$(printf '%s' "$ccl" | grep -ci -- "$kw" || true)
-      [ "$n" -gt 0 ] && echo "cursor changelog mentions '$kw' ($n) -> recheck probes/$probe"
-    done
-  else
-    echo "cursor changelog not reachable; read cursor.com/docs/cli/changelog"
-  fi
-fi
-exit 0
+[[ -f "$cl" ]] || die "no changelog at $cl; save the release notes for $reviewed..$ver (https://x.ai/changelog/build) and pass --changelog FILE"
+heads="$(grep -oE '^#+ *v?[0-9]+\.[0-9]+\.[0-9]+' "$cl" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | sort -uV)" \
+  || die "$cl has no '# X.Y.Z' version headings"
+oldest="$(head -1 <<<"$heads")"; newest="$(tail -1 <<<"$heads")"
+echo "changelog: $cl covers $oldest..$newest"
+gap=""
+[[ "$newest" == "$ver" ]] || gap="newest heading $newest is not the installed $ver"
+[[ "$(printf '%s\n%s\n' "$oldest" "$reviewed" | sort -V | head -1)" == "$oldest" ]] \
+  || gap="${gap:+$gap; }oldest heading $oldest is above the reviewed $reviewed"
+
+awk -F'\t' '$1!="reviewed" && $1!~/^#/ && NF>=2 {print $1"\t"$2}' "$map" | while IFS=$'\t' read -r kw probe; do
+  [[ -f "$here/probes/$probe" ]] || die "map row '$kw' names a missing probe: probes/$probe"
+  n="$(grep -ciF -- "$kw" "$cl")" || [[ $? -eq 1 ]] || die "grep failed on $cl"
+  [[ "${n:-0}" -gt 0 ]] && echo "changelog mentions '$kw' ($n) -> recheck probes/$probe"
+  :
+done
+[[ -z "$gap" ]] || die "changelog does not cover reviewed..installed ($reviewed..$ver): $gap. Save the missing release notes (https://x.ai/changelog/build) and pass --changelog FILE"

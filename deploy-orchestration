@@ -41,6 +41,9 @@ Rules:
   `none` installs and checks nothing. A dirty/untracked root copy fails; a root copy canon never
   published (DIVERGED) fails unless --override-path names it; older published copies update.
   A leftover build_type= in project.config fails (delete it). Not run with --host-only.
+- Leftover keys: a root or worktree whose project.config (local, untracked) or tracked
+  project.config.example still has a retired key (cursor_bin=) gets a LEFTOVER line. These
+  files are project-owned, so deploy changes nothing and the exit status is unaffected.
 - Class root goes to project roots only, never into worktrees (setup_agent.sh, remove_worktree.sh).
 - Class master is payload for every branch except orchestration. Master can advance
   or be rewritten after a fork, so ancestry is not the test. The file is removed from
@@ -133,6 +136,27 @@ def entries_for(src, man, src_tree, classes):
 def is_managed(repo, path):
     out = git(repo, "check-attr", "filter", "--", path, check=False)
     return out.strip().endswith(": manage-configs")
+
+# Keys canon no longer reads. project.config is untracked and project.config.example is
+# project-owned, so publish cannot drop them; deploy only reports them (Report.notes).
+RETIRED_CONFIG_KEYS = {
+    "cursor_bin": "unused since Cursor support was removed",
+}
+
+def retired_config_notes(path, label, rep):
+    for name in ("project.config", "project.config.example"):
+        f = os.path.join(path, name)
+        if not os.path.isfile(f):
+            continue
+        if not os.access(f, os.R_OK):
+            rep.notes.append("%s: %s not readable; retired keys not checked" % (label, name))
+            continue
+        with open(f, errors="replace") as fh:
+            for n, line in enumerate(fh, 1):
+                key = line.split("=", 1)[0].strip()
+                if "=" in line and key in RETIRED_CONFIG_KEYS:
+                    rep.notes.append("%s: %s:%d has %s= (%s); delete that line" % (
+                        label, name, n, key, RETIRED_CONFIG_KEYS[key]))
 
 def worktrees(host):
     out = git(host, "worktree", "list", "--porcelain")
@@ -254,6 +278,7 @@ def skip_fix(kind, f, tree_name, path, host):
 class Report:
     def __init__(self):
         self.rows, self.fail, self.warn = [], [], []
+        self.notes = []  # project-owned leftovers: reported, never changed, not problems
         self.skips = []  # (host, wt label, path, host path, Skip)
     def row(self, host, wt, status, detail=""):
         self.rows.append((host, wt, status, detail))
@@ -281,6 +306,10 @@ class Report:
                 print("%-28s %-34s %-12s %s" % (host, wt, st, d))
         if quiet:
             print("up-to-date (%d): %s" % (len(quiet), ", ".join(quiet)))
+        if self.notes:
+            print("\n==== LEFTOVERS (project-owned; deploy changes nothing) ====")
+            for n in self.notes:
+                print("LEFTOVER " + n)
         bad = self.not_updated()
         if self.skips or self.fail or self.warn:
             print("\n==== PROBLEMS ====")
@@ -899,6 +928,12 @@ def main():
     OVERRIDE_PATHS.extend(a.override_path)
     pushed = []
     first_src = src
+    for host in hosts:
+        retired_config_notes(host, "%s (root)" % os.path.basename(host), rep)
+        for wt, _why in worktrees(host):
+            if os.path.realpath(wt) != os.path.realpath(host):
+                retired_config_notes(wt, "%s %s" % (os.path.basename(host),
+                                     os.path.relpath(wt, host) if wt.startswith(host + "/") else wt), rep)
     for host in hosts:
         hl = os.path.basename(host)
         # Stage 1: shared set from the publishing source (canonical once updated) -> host root.

@@ -35,14 +35,14 @@ Job:
   -C, --worktree DIR       git worktree the agent works in (default: toplevel of $PWD)
 
 Agent:
-  -b, --backend NAME       grok-build (default) | cursor | antigravity | grokbot-webhook
+  -b, --backend NAME       grok-build (default) | antigravity | grokbot-webhook
   -m, --model ID           model passed to the backend
   -e, --effort LEVEL       reasoning effort passed to the backend
   -t, --max-turns N        turn cap per agent run (default 200 executor, 80 reviewer, 80 tester)
   -T, --timeout SEC        wall-clock cap per agent run (0 = none)
   -u, --rules FILE         role card for this role (default: roles/ROLE.md at the worktree
                            root, as run-grok-* use roles/<role>.md; else dispatch/roles/ROLE.md)
-  --agent-bin PATH         agent program the backend runs (default grok / cursor-agent / agy)
+  --agent-bin PATH         agent program the backend runs (default grok / agy)
   -w, --review-launch CMD  launch hook for in-process reviews (default: the same hook)
 
 Executor:
@@ -254,7 +254,7 @@ run_agent() {
     cp "$dir/agent.out" "$A_TEXT"
     if [[ -s "$dir/text.err" ]]; then say "WARNING $role${review:+ ($review)}: agent output is not in the $backend format ($(head -n 1 "$dir/text.err")); its raw output is the result (see $dir/text.err)"; fi
   fi
-  # A backend without a cost field (cursor, antigravity) leaves A_COST empty; the reason is in cost.err.
+  # A backend without a cost field (antigravity) leaves A_COST empty; the reason is in cost.err.
   if ! A_COST=$(backend_cost "$dir/agent.out" 2>"$dir/cost.err"); then A_COST=""; fi
   say "END $role${review:+ ($review)} rc=$A_RC cost=${A_COST:-?}"
   if [[ ( $A_RC -eq 126 || $A_RC -eq 127 ) && ! -s "$dir/agent.out" ]]; then

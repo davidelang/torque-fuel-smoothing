@@ -10,6 +10,30 @@ library plus the openssl binary (RS256 signing of the service-account JWT); noth
   play-publish --max-version-code --key SA.json
                (--package ID | --aab FILE --aapt2 PATH --work-dir DIR)
 
+  play-publish --release-name --version-code N --version-name NAME
+  play-publish --release-commit NAME
+  play-publish --next-base --play-max N --file-base B
+
+versionCode policy (Android, every project on this build kit). app/versionCode.txt holds
+the release BASE. Each store versionCode is BASE*10 + DIGIT:
+  digit 0  Play AAB (the only code deploy --play uploads)
+  digit 1  armeabi-v7a APK
+  digit 2  arm64-v8a APK
+  digit 3  x86_64 APK
+  digit 4-9 reserved
+The project's app/build.gradle(.kts) computes those codes from the file (see the kit
+README, "versionCode policy"). deploy --play refuses a bundle whose versionCode does not
+end in 0, or that is not above Play's highest versionCode.
+
+--next-base prints "next-base B play-code C": the base build_app --play commits, from
+Play's highest versionCode H and the file's value F, with P = H // 10 + 1 (the lowest base
+whose Play code is above H):
+  F <= P              B = P   (Play is the truth; F == P is an unused bump, kept as is)
+  F > P and F > H     B = F   (an unused pre-policy versionCode, e.g. 40 with Play at 39)
+  F > P and F <= H    B = F+1 (a pre-policy versionCode already on Play: 39 -> base 40,
+                               Play 400; a hand-set base above P is read the same way)
+B*10 is always above H. No Play call.
+
 Every failure prints one ERROR line and exits 1. --dry-run finalizes the notes first, then
 opens a short-lived edit to read the tracks and check the notes base, then deletes the edit
 (no upload, no commit).
@@ -32,9 +56,11 @@ Seed a lightweight play tag on the commit last uploaded to Play, and do not push
   git tag play <commit>            # master
   git tag <branch>/play <commit>   # any other branch
 
-The commit is the @hash in the highest Play release name (for example
-"36 (v0.9.10 @1bd75c80b0f4)"), or pass --notes-base <commit> this once; a successful
-upload creates the play tag. Never guesses a branch or HEAD. Not an annotated tag: git
+The commit is the one the highest Play release name names: the describe's -g<hash>
+("40 (v0.9.10-3-g1bd75c80b)"), else its exact tag ("41 (v0.9.11)", a reliable tag), or
+on older uploads the @hash ("36 (v0.9.10 @1bd75c80b0f4)"). play-publish --release-commit
+NAME prints it as "release-commit SHA"; tag that SHA. Or pass --notes-base <commit> this
+once; a successful upload creates the play tag. Never guesses a branch or HEAD. Not an annotated tag: git
 describe would then pick play as versionName.
 
 After a successful Play edit commit, the tag is force-moved to this bundle's build commit
@@ -46,8 +72,23 @@ bundle (0 if there are none) as the line "max-version-code N" and exits. Used by
 build_app --play. It needs --key and either --package or a readable --aab (to read the
 applicationId). No upload.
 
-Release names look like "25 (v0.9.3 @a36abf76ad08)": readable versionName plus the stamped
-build commit (not a blind HEAD read at upload time). Bundle versionName is unchanged.
+Release names look like "<versionCode> (<versionName>)", e.g. "39 (v0.9.3)" or
+"39 (fdroid-compatibility-start-62-g4ed61d99f)" (45 characters). The commit is not added
+again: a describe versionName already carries its -g<hash>, and a versionName with no hash
+is an exact tag, which is reliable. Older uploads named "25 (v0.9.3 @a36abf76ad08)" are
+still read. Bundle versionName is unchanged.
+Play Console caps a release name at 50 characters; names are kept under 50 (at most 49).
+When the name would still be longer, only the branch/tag part of the versionName (before
+git describe's "-<steps>-g<hash>") is cut from the right and marked "~", so the versionCode,
+step count and hash stay whole. If even those fixed parts do not fit, it is an error before
+any Play call. A cut exact tag (no hash) cannot be resolved back to a commit.
+
+  play-publish --release-name --version-code N --version-name NAME
+               prints "release-name NAME" (no Play call, no key); build_app --play uses it.
+  play-publish --release-commit NAME
+               prints "release-commit SHA": the commit a Play release name names (the
+               describe -g<hash>, the exact tag, or an older @hash), in this repository.
+               No Play call. An unusable name is an error.
 """
 import argparse, base64, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 
@@ -55,20 +96,137 @@ API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/
 UPLOAD = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/"
 SCOPE = "https://www.googleapis.com/auth/androidpublisher"
 NOTES_LIMIT = 500
-HASH_RX = re.compile(r"-g([0-9a-f]{7,40})(?![0-9A-Za-z])")  # legacy describe inside "15 (v0.9.2-38-gb2c2ca61)"
-PROV_RX = re.compile(r"@([0-9a-f]{7,40})(?![0-9A-Za-z])")  # stamped build commit: "25 (v0.9.3 @a36abf76ad08)"
+HASH_RX = re.compile(r"-g([0-9a-f]{4,40})(?![0-9A-Za-z])")  # describe hash: "39 (v0.9.2-38-gb2c2ca61)"
+PROV_RX = re.compile(r"@([0-9a-f]{7,40})(?![0-9A-Za-z])")  # older uploads: "25 (v0.9.3 @a36abf76ad08)"
 NAME_RX = re.compile(r"^\d+ \((.+)\)$")  # Play release name written by format_release_name / older uploads
 COMMIT_RX = re.compile(r"^[0-9a-f]{7,40}$")
 
 
-def format_release_name(vc, vname, commit):
-    """Play release name: readable versionName plus explicit stamped build commit."""
-    if not COMMIT_RX.fullmatch(commit):
-        die("build commit %r is not a hex git object name" % (commit,))
+# Play Console caps a release name at 50 characters; deploy --play failed on VehicleExpenses'
+# fdroid-compatibility branch when names also carried "@<commit12>" (59 characters). Names are
+# now "VC (versionName)" and kept under 50 (at most RELEASE_NAME_MAX).
+RELEASE_NAME_MAX = 49
+
+# versionCode policy: store code = base*10 + digit (table in the docstring).
+VERSION_CODE_DIGITS = {0: "Play AAB", 1: "armeabi-v7a", 2: "arm64-v8a", 3: "x86_64"}  # 4-9 reserved
+PLAY_DIGIT = 0
+PLAY_MAX_VERSION_CODE = 2100000000  # Play's largest allowed versionCode
+
+
+def play_version_code(base):
+    """Play AAB versionCode for a base (base*10 + PLAY_DIGIT); dies when out of Play's range."""
+    if base < 1:
+        die("versionCode base %d is not positive" % base)
+    code = base * 10 + PLAY_DIGIT
+    if code > PLAY_MAX_VERSION_CODE:
+        die("versionCode base %d gives Play versionCode %d, above Play's limit %d" % (base, code, PLAY_MAX_VERSION_CODE))
+    return code
+
+
+def next_version_base(play_max, file_base):
+    """(base, note) for build_app --play from Play's highest versionCode and app/versionCode.txt.
+    Rules in the docstring ("--next-base"); base*10 is always above play_max."""
+    if play_max < 0 or file_base < 0:
+        die("Play highest %d and file base %d must not be negative" % (play_max, file_base))
+    p = play_max // 10 + 1
+    if file_base <= p:
+        base, note = p, None
+    elif file_base > play_max:
+        base = file_base
+        note = ("app/versionCode.txt %d is above Play's highest versionCode %d and above any base "
+                "Play implies (%d): read as an unused pre-policy versionCode, kept as the base" % (file_base, play_max, p))
+    else:
+        base = file_base + 1
+        note = ("app/versionCode.txt %d is a pre-policy versionCode already on Play (highest %d): "
+                "the base continues at %d (Play versionCode %d)" % (file_base, play_max, base, base * 10))
+    code = play_version_code(base)
+    if code <= play_max:
+        die("internal: base %d gives Play versionCode %d, not above Play's highest %d" % (base, code, play_max))
+    return base, note
+
+
+def main_next_base():
+    """--next-base: print 'next-base B play-code C' (no Play call). build_app --play uses it."""
+    ap = argparse.ArgumentParser(
+        prog="play-publish --next-base",
+        description="Print the next versionCode base and its Play versionCode (base*10) from Play's "
+        "highest versionCode and app/versionCode.txt. No Play call.",
+        epilog="Details: the docstring at the top of play-publish.")
+    ap.add_argument("--next-base", action="store_true", required=True, help="print 'next-base B play-code C' and exit")
+    ap.add_argument("--play-max", required=True, type=int, metavar="N", help="Play's highest versionCode (0 if none)")
+    ap.add_argument("--file-base", required=True, type=int, metavar="B", help="the integer in app/versionCode.txt")
+    a = ap.parse_args()
+    base, note = next_version_base(a.play_max, a.file_base)
+    if note:
+        print("NOTE: " + note, file=sys.stderr)
+    print("next-base %d play-code %d" % (base, play_version_code(base)))
+    return 0
+DESCRIBE_TAIL_RX = re.compile(r"-[0-9]+-g[0-9a-f]{4,40}$")  # git describe's "-<steps>-g<hash>"
+TRUNC_MARK = "~"
+
+
+def format_release_name(vc, vname):
+    """Play release name: "VC (VERSIONNAME)". No commit is added: a describe versionName
+    carries its -g<hash>, and a versionName without one is an exact (reliable) tag.
+
+    Safety net: when longer than RELEASE_NAME_MAX, only the branch/tag part of the
+    versionName (everything before git describe's "-<steps>-g<hash>") is cut, from the right,
+    and marked with TRUNC_MARK; the versionCode, step count and hash are always kept whole.
+    Deterministic. Dies when even those fixed parts do not fit. The bundle's versionName
+    itself is never changed."""
     vname = (vname or "").strip()
-    if (not vname) or ("(" in vname) or (")" in vname) or ("\n" in vname):
+    if (not vname) or ("(" in vname) or (")" in vname) or ("\n" in vname) or ("@" in vname):
         die("versionName %r is empty or not safe to put in a Play release name" % (vname,))
-    return "%d (%s @%s)" % (vc, vname, commit[:12])
+    full = "%d (%s)" % (vc, vname)
+    if len(full) <= RELEASE_NAME_MAX:
+        return full
+    m = DESCRIBE_TAIL_RX.search(vname)
+    tail = m.group(0) if m else ""
+    head = vname[:len(vname) - len(tail)]
+    fixed = len("%d (%s)" % (vc, tail)) + len(TRUNC_MARK)
+    room = RELEASE_NAME_MAX - fixed
+    if room < 1:
+        die("Play release name %r is %d characters; even versionCode %d and the describe tail %r "
+            "need %d, leaving no room for the branch/tag %r (Play release names must stay "
+            "under 50, at most %d)" % (full, len(full), vc, tail, fixed, head, RELEASE_NAME_MAX))
+    return "%d (%s%s%s)" % (vc, head[:room], TRUNC_MARK, tail)
+
+
+def main_release_name():
+    """--release-name: print the Play release name deploy --play will use, as
+    'release-name NAME'. No Play contact, no key. build_app --play calls this so both
+    scripts use the one format_release_name."""
+    ap = argparse.ArgumentParser(
+        prog="play-publish --release-name",
+        description="Print the Play release name for a versionCode and versionName "
+        "(truncating the branch/tag part to fit Play's limit). No Play call.",
+        epilog="Details: the docstring at the top of play-publish.")
+    ap.add_argument("--release-name", action="store_true", required=True,
+                    help="print 'release-name NAME' and exit")
+    ap.add_argument("--version-code", required=True, type=int, metavar="N")
+    ap.add_argument("--version-name", required=True, metavar="NAME", help="the bundle's versionName")
+    a = ap.parse_args()
+    name = format_release_name(a.version_code, a.version_name)
+    full = "%d (%s)" % (a.version_code, a.version_name.strip())
+    if name != full:
+        print("NOTE: Play release name shortened from %d to %d characters (limit: under 50); "
+              "versionName stays %s" % (len(full), len(name), a.version_name.strip()), file=sys.stderr)
+    print("release-name %s" % name)
+    return 0
+
+
+def main_release_commit():
+    """--release-commit NAME: print 'release-commit SHA', the commit a Play release name
+    names, resolved in this repository (for seeding the play tag). No Play call."""
+    ap = argparse.ArgumentParser(
+        prog="play-publish --release-commit",
+        description="Print the commit a Play release name names: the describe -g<hash>, the "
+        "exact tag, or an older @hash. No Play call.",
+        epilog="Details: the docstring at the top of play-publish.")
+    ap.add_argument("--release-commit", required=True, metavar="NAME", help="a Play release name")
+    a = ap.parse_args()
+    print("release-commit %s" % release_name_commit(a.release_commit))
+    return 0
 
 
 def git_commit(rev):
@@ -96,7 +254,9 @@ def resolve_exact_tag(label):
 
 def notes_base_from_release_name(name):
     """Return (kind, value) for a Play release name, or (None, reason) if unusable.
-    kind is 'provenance', 'describe-hash', or 'tag'; value is the hash/tag label."""
+    kind is 'provenance' (older "@hash" names), 'describe-hash' (the versionName's -g<hash>,
+    or a bare describe --always hash), or 'tag' (an exact tag: reliable); value is the
+    hash/tag label. A tag cut to fit the length limit (marked TRUNC_MARK) is unusable."""
     name = (name or "").strip()
     m = PROV_RX.search(name)
     if m:
@@ -110,8 +270,28 @@ def notes_base_from_release_name(name):
     label = m.group(1).strip()
     if PROV_RX.search(label) or "@" in label:
         return None, "name %r has a malformed @provenance" % (name,)
-    # Bare exact-tag legacy names such as "24 (v0.9.3)".
+    if TRUNC_MARK in label:
+        return None, "name %r has a shortened tag and no hash; give the commit with --notes-base" % (name,)
+    if COMMIT_RX.fullmatch(label):
+        return "describe-hash", label  # describe --always with no tag: just the hash
+    # Exact-tag names such as "24 (v0.9.3)".
     return "tag", label
+
+
+def release_name_commit(name):
+    """Full commit a Play release name names, in this repository; dies when it cannot."""
+    kind, value = notes_base_from_release_name(name)
+    if kind is None:
+        die(value)
+    if kind == "tag":
+        c = resolve_exact_tag(value)
+        if not c:
+            die("release name %r names tag %r, which is not a tag here" % (name, value))
+        return c
+    c = git_commit(value)
+    if not c:
+        die("release name %r names commit %s (%s), which is not a commit here" % (name, value, kind))
+    return c
 
 def die(msg):
     print("ERROR: " + msg, file=sys.stderr)
@@ -303,7 +483,7 @@ def local_notes_base(notes_file, notes_base_arg):
     base = play_tag_commit(start)
     if not base:
         die("no local '%s' tag and no '%s' tag to start the notes after. Seed a lightweight tag on "
-            "the commit last uploaded to Play (the @hash in the highest Play release name), and do "
+            "the commit last uploaded to Play (play-publish --release-commit '<highest Play release name>'), and do "
             "not push it:  git tag %s <commit>    Or pass --notes-base <commit> or --notes-file FILE "
             "this once; a successful ./deploy --play creates the '%s' tag. Play is not queried before "
             "the notes editor; nothing uploaded" % (name, start, name, name))
@@ -449,6 +629,12 @@ def main_max_version_code():
 def main():
     if "--max-version-code" in sys.argv:
         return main_max_version_code()
+    if "--release-name" in sys.argv:
+        return main_release_name()
+    if "--release-commit" in sys.argv:
+        return main_release_commit()
+    if "--next-base" in sys.argv:
+        return main_next_base()
     global TOKEN
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(line_buffering=True)
@@ -460,7 +646,7 @@ def main():
     ap.add_argument("--aab", required=True, metavar="FILE", help="the bundle to upload")
     ap.add_argument("--version-code", required=True, type=int, metavar="N", help="versionCode the build recorded")
     ap.add_argument("--build-commit", required=True, metavar="SHA",
-                    help="full commit recorded in play.json for this bundle (stamped build; used in the Play release name)")
+                    help="full commit recorded in play.json for this bundle (must be HEAD; the play tag moves to it)")
     ap.add_argument("--aapt2", required=True, metavar="PATH", help="aapt2 binary, to read the bundle manifest")
     ap.add_argument("--key", required=True, metavar="SA.json", help="service-account key file")
     nb = ap.add_mutually_exclusive_group()
@@ -477,6 +663,10 @@ def main():
     pkg, vc, vname = badging(a.aab, a.aapt2)
     if vc != a.version_code:
         die("%s has versionCode %d but build_app recorded %d" % (a.aab, vc, a.version_code))
+    if vc % 10 != PLAY_DIGIT:
+        die("%s has versionCode %d, which does not end in %d: Play bundles are base*10 (versionCode "
+            "policy). Make app/build.gradle(.kts) set the Play versionCode to app/versionCode.txt * 10 "
+            "and run ./build_app --play" % (a.aab, vc, PLAY_DIGIT))
     build_commit = git_commit(a.build_commit)
     if not build_commit:
         die("--build-commit %s is not a commit in this repository" % a.build_commit)
@@ -488,9 +678,12 @@ def main():
         die("HEAD is not a commit")
     if build_commit != head:
         die("--build-commit %s is not HEAD %s (play.json stamp out of date?)" % (build_commit[:12], head[:12]))
-    release_name = format_release_name(vc, vname, build_commit)
+    release_name = format_release_name(vc, vname)
     print("Bundle: %s  versionCode %d  versionName %s" % (pkg, vc, vname))
     print("Release name will be: %s (stamped build %s)" % (release_name, build_commit[:12]))
+    if release_name != "%d (%s)" % (vc, vname.strip()):
+        print("Release name shortened to %d characters (Play limit: under 50); only the branch/tag "
+              "part of versionName %s was cut" % (len(release_name), vname.strip()))
 
     # Notes first: no token(), no Play HTTP. The OAuth access token lasts ~1h (service-account
     # JWT exp is now+3600, and Google's token response is typically 3600s); an open Play edit
@@ -511,6 +704,9 @@ def main():
         for b in bundles:
             if int(b.get("versionCode", -1)) == vc:
                 die("Play already has a bundle with versionCode %d (uploaded before); run ./build_app --play" % vc)
+        highest = max_version_code(tracks, bundles)
+        if vc <= highest:
+            die("versionCode %d is not above Play's highest versionCode %d; run ./build_app --play" % (vc, highest))
         top = max(rel, key=lambda x: x[1]) if rel else None
         if top:
             print("Play now: highest versionCode %d on %s ('%s')" % (top[1], top[0], top[2]))

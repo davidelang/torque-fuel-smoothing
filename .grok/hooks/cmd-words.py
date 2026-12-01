@@ -9,9 +9,6 @@ after VAR=value words and the wrappers env/nohup/time/exec/command/nice/sudo/tim
 
   build COMMAND          exit 1 when a command word is build_app or commit-build (any path), else 0
   git-commit COMMAND     exit 1 when a command word is git and its subcommand is add or commit, else 0
-  channel-watch COMMAND  print "PLAN<TAB>NODE<TAB>stop|arm" for each run of cursor-channel-watch
-                         (any path): [PLAN] NODE [--stop]; PLAN is empty when only NODE is
-                         given; nothing when there is none
 An unparsable command (unbalanced quotes) exits 2 with the reason on stderr.
 """
 import os
@@ -88,8 +85,8 @@ def git_subcommand(ws):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in ("build", "git-commit", "channel-watch"):
-        print("usage: cmd-words.py build|git-commit|channel-watch COMMAND", file=sys.stderr)
+    if len(sys.argv) != 3 or sys.argv[1] not in ("build", "git-commit"):
+        print("usage: cmd-words.py build|git-commit COMMAND", file=sys.stderr)
         sys.exit(2)
     mode, text = sys.argv[1], sys.argv[2]
     try:
@@ -99,18 +96,7 @@ def main():
         sys.exit(2)
     if mode == "build":
         sys.exit(1 if any(os.path.basename(c[0]) in ("build_app", "commit-build") for c in cmds) else 0)
-    if mode == "git-commit":
-        sys.exit(1 if any(os.path.basename(c[0]) == "git" and git_subcommand(c) in ("add", "commit") for c in cmds) else 0)
-    for c in cmds:
-        if os.path.basename(c[0]) != "cursor-channel-watch":
-            continue
-        args, act = c[1:], "arm"
-        if args and args[-1] == "--stop":
-            args, act = args[:-1], "stop"
-        if len(args) == 1:
-            args = [""] + args
-        if len(args) == 2:
-            print("%s\t%s\t%s" % (args[0], args[1], act))
+    sys.exit(1 if any(os.path.basename(c[0]) == "git" and git_subcommand(c) in ("add", "commit") for c in cmds) else 0)
 
 
 main()
