@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Fuel Smoothing for Torque</title>
+<style>
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.5;
+      max-width: 52rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; color: #111; background: #fafafa; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #eee; background: #121212; } a { color: #8ab4f8; }
+      th, td { border-color: #444; } code { background: #2a2a2a; } pre { background: #1e1e1e; }
+      h2 { border-bottom-color: #444; } }
+    h1, h2, h3 { line-height: 1.25; } h1 { font-size: 1.75rem; }
+    h2 { font-size: 1.35rem; margin-top: 2rem; border-bottom: 1px solid #ccc; padding-bottom: .25rem; }
+    table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .95rem; }
+    th, td { border: 1px solid #ccc; padding: .4rem .55rem; vertical-align: top; }
+    th { background: rgba(0,0,0,.05); text-align: left; }
+    code { font-size: .9em; padding: .1em .3em; border-radius: 4px; background: #eee; }
+    pre { padding: .75rem; overflow: auto; border-radius: 8px; background: #f0f0f0; }
+    pre code { background: transparent; padding: 0; }
+    img { max-width: 100%; height: auto; border: 1px solid #333; border-radius: 8px; margin: 12px 0; }
+    hr { border: none; border-top: 1px solid #ccc; margin: 1.5rem 0; }
+    ul, ol { padding-left: 1.4rem; } .langs { font-size: .9rem; margin-bottom: 1rem; }
+</style>
+</head>
+<body>
+<h1 id="fuel-smoothing-for-torque">Fuel Smoothing for Torque</h1>
+<p>Fuel Smoothing is a plugin for <strong>Torque Pro</strong>. It reads the fuel-level sensor, holds the displayed level steady when fuel sloshes, and maps that smoothed level through one curve per tank. You get a steadier reading and a corrected (linearized) percent. The plugin does not write Torque's stock fuel level (012F). A custom PID can read the Corrected value so Torque's own fuel remaining and distance to empty use it.</p>
+<p>It is not affiliated with Torque or Ian Hawkins.</p>
+<p>The setup screen is one scrolling page. <strong>Help</strong> and <strong>About</strong> are on the title row.</p>
+<h2 id="smoothing">Smoothing</h2>
+<p>Braking, accelerating, cornering, and slopes move the fuel in the tank, so the raw level can swing by 10% or more. The plugin rejects those swings and changes the displayed level only slowly, at a limited rate.</p>
+<p><strong>Smoothing τ seconds</strong> adds exponential averaging on top of that. The range is 0 to 600. Zero means no extra averaging. The default is 0.</p>
+<p><strong>Max skew %/s</strong> is the most the smoothed level may change per second while driving. It must be greater than 0 and at most 10. The default is 0.05. If the smoothed level is slow to follow a real change, raise it a little (for example 0.1).</p>
+<p>The smoothed reading is published as <strong>[FuelSmooth] Smoothed Fuel Level</strong> (short name SmFuel, id ffd001), in percent. Put it on any Torque dashboard.</p>
+<p>Earlier versions published a corrected percent and a tank size for each of Chunk, Band, and Kalman, plus Remaining and DTE. Those names are no longer registered or written. The plugin does not blank them on connect, because a write under those names would create the entries again. In Torque, open <strong>Manage extra PIDs</strong> and delete leftover Chunk, Band, and Kalman rows, <strong>Remaining</strong> and <strong>DTE</strong> rows, any <strong>0-equation</strong> <strong>[FixFuel]</strong> or <strong>[OldFord]</strong> rows, and any second copy of a Smoothed, Corrected, or Tank Est reading. Keep the one entry per output that updates on the next connected drive (the live short names are SmFuel, Corr, and TankEst, plus each extra tank's smoothed and corrected names). Use Torque's own fuel remaining and distance to empty.</p>
+<h2 id="burn-gate">Burn gate</h2>
+<p>While the engine is running, the plugin adds up the fuel used from Torque's fuel-flow reading. Fuel is counted only when RPM is above 0 and the flow reading is fresh and changing. A stale or held value is never counted. If the vehicle reports no RPM, a fresh, changing MAF reading is used instead. The first minute after connecting is a little more lenient while Torque's readings start.</p>
+<p>Fuel is counted only while the engine runs. The plugin itself runs only while Torque is connected to the ECU, about once a second, and it stops when Torque disconnects.</p>
+<p>Standard OBD fuel-rate readings and Torque's calculated fuel flow are always read as liters, which is how they are reported. You do not set that. Only a manufacturer-specific flow PID can need an override, <code>"flowUnit": "gal"</code> or <code>"l"</code>, in that profile's <code>profile.json</code>. There is no settings control for this yet. If fuel used looks about 3.8 times too high or too low, liters and gallons are mixed on that kind of PID.</p>
+<p>Tank Est is written in Torque's own volume unit (gallons or liters). That unit is fixed when the plugin registers the reading with Torque, so a later unit change does not create a second Tank Est entry. The plugin does not publish fuel remaining or distance to empty, and it does not write 012F. Torque computes remaining and distance to empty from a custom PID that reads Corrected, the tank size in the Torque vehicle profile, and that profile's long-term mpg.</p>
+<h2 id="install-and-enable">Install and enable</h2>
+<p>You need Torque Pro (the paid Android app) and a working OBD-II adapter. Torque Lite does not support plugins. The fuel level has to be readable by one of the sources below.</p>
+<ol>
+<li>Install Fuel Smoothing and Torque Pro.</li>
+<li>In Torque, open <strong>Settings → Plugins</strong> and enable Fuel Smoothing.</li>
+<li>Open Fuel Smoothing once and allow notifications.</li>
+<li>In Android settings, set Fuel Smoothing's battery use to <strong>Unrestricted</strong>, so Torque can start the plugin in the background. If background start is denied, a "Tap to start Fuel Smoothing" notification appears. Tap it once.</li>
+<li>Connect Torque to the vehicle.</li>
+</ol>
+<p>If the <strong>[FuelSmooth]</strong> readings never appear in Torque, confirm the plugin is enabled, restart Torque, and open Fuel Smoothing once. If the plugin does not start in the background, set battery use to Unrestricted and tap the "Tap to start" notification when you see it.</p>
+<h2 id="help">Help</h2>
+<p><img alt="Help" src="images/phone/help.jpg" /></p>
+<p><strong>Help</strong> opens a short quick start and <strong>Full manual (online)</strong>, which opens this manual.</p>
+<h2 id="about">About</h2>
+<p><img alt="About" src="images/phone/about.jpg" /></p>
+<p><strong>About</strong> shows the version, the license, and the open-source libraries. <strong>Privacy</strong>, <strong>Send feedback</strong>, and <strong>Tip</strong> are on that page.</p>
+<h2 id="vehicle-profile">Vehicle profile</h2>
+<p><img alt="Upper setup screen" src="images/phone/setup-top.jpg" /></p>
+<p>Data is tied to the vehicle profile selected in Torque. A new Torque profile name gets its own plugin profile. Pick the right profile in Torque before you drive. The plugin cannot switch Torque's profile, and it cannot change Torque's tank capacity.</p>
+<p><strong>Profile name</strong> is the name of this profile. <strong>Make</strong> (with <strong>Detect</strong> beside the fuel source) is used only to decide which brand-specific fuel PIDs detection may try.</p>
+<p>On connect, the plugin reads what the ECU provides (VIN, calibration ID, and similar). It uses that to notice when the selected Torque profile looks like a different vehicle:</p>
+<ul>
+<li><strong>Recording to …</strong> means the plugin is sure this is a different, already-known vehicle. Data goes to that vehicle. Switch Torque's profile to match.</li>
+<li>A vehicle with a known VIN, or a new VIN, is used automatically. A different VIN under the same Torque profile is a different vehicle and gets its own profile, which learns its own sizes.</li>
+<li>A vehicle that sends no VIN is used automatically when exactly one saved no-VIN profile matches its protocol and supported-PID list, Torque already has that profile selected, and the live fuel level agrees (within 6 points) with the last trusted level recorded for it (frozen or stuck readings are skipped). Until the vehicle is decided, the plugin actively asks the vehicle for what it compares: it re-asks unanswered supported-PID lists, always runs the Ford 16C1 check on a no-VIN J1850 PWM vehicle, and requests fresh fuel readings instead of waiting for Torque's dashboard to poll them. This usually takes a few seconds after connecting; if no fresh level arrives within 90 seconds, it asks.</li>
+<li>Otherwise the plugin asks, for example <strong>Confirm this is …</strong> or <strong>Which vehicle is this?</strong>. When more than one saved profile could be this vehicle, the question lists every one of them plus <strong>none, it's new</strong>, which starts a new profile. <strong>none, it's new</strong> is offered in every question. The question is a heads-up notification that stays until answered, and the setup page shows it as a popup and a red banner. The notification has buttons only when there are three choices or fewer; with more, tap it to choose on the setup page. <strong>Decide later</strong> hides the popup while you look at other settings; the banner stays, and the popup returns the next time you open the page. Until you choose, the drive is held aside and is not learned from. If you do not choose before the drive ends, or a match times out, the drive is kept <strong>unassigned</strong> and is still not learned from. The setup page lists every unassigned drive so you can assign it to an existing vehicle or <strong>none, it's new</strong>. Unassigned drives are never deleted automatically. <strong>Discard this drive</strong> is the only way to throw one away, and only when you choose it.</li>
+<li>While a question is open, the dash still shows the live smoothed level, and each corrected percent reads the same as the smoothed level. No learned map is used until the vehicle is decided.</li>
+</ul>
+<p>Each time Torque connects to the ECU, a new drive starts. The plugin does not assume anything about fuel used between drives. Readings during hard acceleration or braking, and shortly after stopping, are not trusted for learning. Fuel is still counted. Heavy work runs at the end of a drive (ECU disconnect). During a drive the last saved map is used.</p>
+<p>When there is a fuel-flow reading but no valid level (no reply, a glitch, or an untrusted moment), the drive log stores the level as <strong>-1</strong>, never 0. Minus one means missing: every analysis skips it, and the fuel burned is still counted.</p>
+<p>After several partial tanks, a learned map and its usable size settle. Fills and drives that cover a wide range of the gauge help the most.</p>
+<h2 id="fuel-source">Fuel source</h2>
+<p><strong>Fuel source</strong> is where the raw level comes from. It is stored per vehicle profile. A new profile starts at <strong>None yet (Detect runs on connect)</strong>. On the first connect the plugin tries the sources that fit the vehicle (brand-specific ones only when the make or VIN matches), one read-only request per second. A source is accepted only after several fresh, steady, non-zero readings. If two different sources agree, it is used and confirmed. Otherwise the plugin asks you, in a notification, to check it against the dash gauge and tap <strong>Confirm</strong>. Confirm is on the setup page and in the notification. Detection runs once per profile on its own. <strong>Detect</strong> on the setup page runs it again. You can also pick a source by hand.</p>
+<p>The sources are:</p>
+<ul>
+<li>None yet (Detect runs on connect)</li>
+<li>SAE 012F Fuel Tank Level</li>
+<li>Mode 22 16C1 (Ford; uses Torque's "[FORD]Fuel Level" PID)</li>
+<li>Ford Mode 22 F42F</li>
+<li>GM Mode 22 12C5 %</li>
+<li>Chrysler 21A2 %</li>
+<li>Chrysler Fuel Level Average</li>
+<li>Toyota cluster 2129 (half-litre counts). The plugin logs the litres and uses a fixed level scale. Tank size is learned as for every other vehicle.</li>
+<li>Torque extra PID by long name</li>
+</ul>
+<p><strong>Custom long name</strong> is only for "Torque extra PID by long name": the exact long name of an extra PID you created in Torque.</p>
+<p><strong>Additional tanks.</strong> <strong>Add additional tank</strong> adds tanks, up to 8 in total. Tank 1 always stays. Each extra tank needs its own Torque extra PID (Mode 22, unique name — not 012F or Ford 16C1). Fuel use is charged only to the active tank. The active tank can be chosen directly or <strong>From PID</strong>, using a select PID whose value is the 1-based tank number. Do not wire a sender onto the PCM fuel-level pin; that causes false fills. Extra tanks publish <code>[FuelSmooth] Tank N Smoothed</code> and <code>Corrected</code>, with N the tank number. Tank 2 uses the shorter names Tank2 Smoothed and Tank2 Corrected.</p>
+<p>A <strong>"No fuel level this drive"</strong> notification means the fuel source gave no usable level for a whole drive (at most one alert per drive). Check the adapter, or run <strong>Detect</strong>. The plugin never changes your source on its own. If the level stays blank or held, pick the correct source. For Mode 22 16C1, Torque must have the "[FORD]Fuel Level" PID. For a custom source, the long name must match exactly. The first few seconds after connecting are ignored while Torque's readings settle.</p>
+<h2 id="learned-tank-size">Learned tank size</h2>
+<p>There is no tank size to enter in the plugin. One curve per tank drives the gauge. A linear curve matches the smoothed level one to one. <strong>Auto-tune</strong>, while on, lets a newly saved publishable Kalman fit replace that curve. Turning Auto-tune on does not apply a fit that already finished. <strong>Load linear curve</strong> and <strong>Import</strong> replace the curve and turn Auto-tune off. <strong>Tank Est</strong> is a display of size (from the curve, else a publishable Kalman fit, else a linear estimate from hard burn chains, else a tank size saved by an earlier version). It does not move the gauge.</p>
+<p>Under <strong>Curve</strong>, the setup page shows the curve kind and version, the Auto-tune switch, Tank Est and its method, above-100% and reserve fuel when the curve has them, the low-smooth trigger when it is set, and the error chart stored for that tank. The chart's horizontal axis is gauge percent. It draws the active curve, the latest Kalman fit, and, for each hard burn chain, the gallons burned minus what a straight-line gauge of Tank Est size expects. Enter your tank size in the Torque vehicle profile, where Torque uses it for its own fuel remaining and distance to empty.</p>
+<p><img alt="Size lines and chart" src="images/phone/fits.jpg" /></p>
+<h2 id="settings">Settings</h2>
+<p><img alt="Lower setup screen" src="images/phone/settings.jpg" /></p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Valid values</th>
+<th>Default</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Show fuel level in notification</td>
+<td>on/off</td>
+<td>on</td>
+<td>Shows the level in the plugin's notification</td>
+</tr>
+<tr>
+<td>Torque Fuel Level (012F)</td>
+<td></td>
+<td></td>
+<td>The plugin does not write 012F. The card shows the Corrected long name and, when Torque has listed that PID, its Torque id and the equation <code>[that id]</code>. <strong>Save 012F override</strong> writes a one-row custom-PID file you import in Torque. If the id is not known yet, no equation is invented</td>
+</tr>
+<tr>
+<td>Smoothing τ seconds</td>
+<td>0 – 600 (0 = no extra averaging)</td>
+<td>0</td>
+<td>Extra exponential averaging on top of slosh rejection</td>
+</tr>
+<tr>
+<td>Max skew %/s</td>
+<td>greater than 0, up to 10</td>
+<td>0.05</td>
+<td>The most the smoothed level may change per second while driving</td>
+</tr>
+<tr>
+<td>Verbose logging</td>
+<td>on/off</td>
+<td>off</td>
+<td>Adds per-second lines to the Android log. Off by default</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Odometer miles</strong> is optional. Enter the reading and tap <strong>Save pin</strong> to anchor distance for this profile.</p>
+<h2 id="fills">Fills</h2>
+<p>Fills have no settings. The plugin does not need to catch a fill while it happens; drives are analyzed afterwards.</p>
+<p><strong>On the dash.</strong> The smoothed level normally changes at most at the max-skew rate, so a fill would take many minutes to show. To let the dash follow a real fill, the plugin waits until the vehicle has been stopped for 60 seconds (slosh and the parking slope settle; traffic-light stops are ignored), takes that settled parked level, and if the level then rises at least 15% above it and stays up for about 20 seconds, the smoothed level follows the pump directly until you drive away or the level clearly drops. If the engine is switched off at the pump and no readings arrive, the level read while stopped before the gap is used as the settled level. This changes only what is displayed. It does not reset anything, start a new chain, or refit a map. A smaller fill simply catches up at the skew rate.</p>
+<p><strong>In the analysis.</strong> At the end of each drive, the stored drives are checked for fuel added. Only levels read at speed (about 8 km/h or more, after 25 seconds of steady driving) are compared, never parked levels, because how the vehicle is parked (nose up or backed in) can move the gauge more than a small fill. When a drive starts at least 5% higher than the previous drive ended, or the level after a stop of a minute or more is at least 5% higher than before it, fuel was added. The maps do not train across that rise.</p>
+<p>If the level ever gets stuck far above the real reading, the plugin re-syncs to the real reading after about 30 seconds stopped, or 2 minutes driving.</p>
+<h3 id="burn-chains">Burn chains</h3>
+<p>Each stretch with no fuel added is a burn chain: the tank holds at least the fuel burned from the chain's highest level to its lowest. A chain does not need to start full or end empty. A fill, full or partial, ends the chain, and the next chain starts at the level reached after the fill.</p>
+<p>When a drive starts at least 5% lower than the previous one ended, some driving was not recorded (for example with the phone not connected). That drop is the chain's gap. A long parked pause with little change is not a gap. A chain with no gap is a firm lower bound on tank size. A chain with a gap is kept too, as a softer bound, because the unrecorded driving may have hidden fuel added.</p>
+<p>Chains are rebuilt from the stored drives at the end of every drive and saved per tank in <code>chains.json</code>. Each entry has the start level (<code>startPct</code>), end level (<code>endPct</code>), recorded fuel burned (<code>burnedGal</code>), total gap (<code>gapPct</code>, with the number of gaps), whether it is a firm bound (<code>hard</code>), its start and end times, the number of drives, and how it started and ended (<code>history</code>, <code>rise</code>, or <code>open</code> for the current chain). Chains do not move the gauge. When the curve has no usable gallons and there is no publishable Kalman size, hard chains can supply the Tank Est display (and that display's PID).</p>
+<p>Keep driving and filling up. Early corrected values can be off. They improve as more partial tanks are logged.</p>
+<h2 id="data-and-privacy">Data and privacy</h2>
+<p>Everything is stored on the phone, in the app's private storage: drive logs, learned maps, and profiles. All history is kept.</p>
+<p>Logged fields are time, fuel level, fuel flow and its unit, speed, ECU status, and smoothing state. No location or GPS is recorded, and the app does not request location permission.</p>
+<p>ECU identity (VIN, calibration ID, supported-PID lists) is stored per profile, only to recognize the vehicle. It is not written to the Android log. The log shows only the last 4 VIN characters and a hash of the calibration ID, even with verbose logging on.</p>
+<p>No data is uploaded. The internet and billing permissions come from Google Play Billing (optional tips). The app connects to Google Play only after you tap <strong>Tip</strong>. <strong>Send feedback</strong> opens your email app with the app version, Android version, and device model filled in. You decide whether to send it.</p>
+<p>Privacy policy: https://fuel-smoothing.lang.hm/privacy/</p>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<ul>
+<li><strong>No [FuelSmooth] PIDs in Torque.</strong> Enable the plugin under Torque → Settings → Plugins. Restart Torque, then open Fuel Smoothing once.</li>
+<li><strong>Plugin does not start in the background.</strong> Set battery use to Unrestricted. Tap the "Tap to start" notification if you see it.</li>
+<li><strong>"No fuel level this drive."</strong> The source gave no usable level for that drive. Check the adapter, or run <strong>Detect</strong>.</li>
+<li><strong>Level stays blank or held.</strong> Pick the correct fuel source. Match a custom long name exactly. Ignore the first few seconds after connecting. If a [FuelSmooth] gauge showed a value and then stayed blank, it is likely bound to a leftover twin entry; delete the extra [FuelSmooth] / 0-equation rows as above and add the gauge again while Torque is connected to the vehicle.</li>
+<li><strong>Fuel level stuck while the trip fuel used keeps rising.</strong> The plugin asks Torque to refresh the fuel-level PID if the level has not moved while about 0.5 gal (or 1.5% of the learned tank) is burned, then treats that reading as stale so it is not used as the last recorded level for a later vehicle match.</li>
+<li><strong>Each [FuelSmooth] output appears twice in Torque.</strong> Delete the copy that never updates (often a short name like Corr or Tank, or a 0-equation import). The plugin now registers, updates, and clears each output under the same long name, short name, and unit.</li>
+<li><strong>Fuel used looks about 3.8× too high or too low.</strong> A manufacturer-specific flow PID has the wrong unit. Set that profile's <code>flowUnit</code>.</li>
+<li><strong>Data went to the wrong vehicle.</strong> Select the right profile in Torque before the drive. Answer the vehicle question in the notification or on the setup page.</li>
+<li><strong>Corrected percent looks off.</strong> More partial tanks tighten the estimate. Early values can be off.</li>
+<li><strong>Torque's fuel remaining or distance to empty looks off.</strong> Torque computes those from the custom PID that reads Corrected, and from the tank size and long-term mpg in the Torque vehicle profile. The plugin does not write 012F. Compare that tank size with Tank Est on the setup page.</li>
+<li><strong>Smoothed level reacts slowly after a real change.</strong> That is the max-skew limit. Raise it a little (for example 0.1).</li>
+</ul>
+<h2 id="one-curve">One curve</h2>
+<p>One curve per tank maps the smoothed level to the published corrected percent. A bundled linear curve leaves the percent unchanged. <strong>Load linear curve</strong> installs that curve and turns <strong>Auto-tune</strong> off. <strong>Import</strong> previews kind, usable gallons, the reliable maximum as a percent, fuel above 100%, reserve, and the low-smooth trigger, and warns when the file's vehicle or source differs. Confirming the preview loads that curve and turns Auto-tune off. A file that breaks the curve rules is refused.</p>
+<p>While <strong>Auto-tune</strong> is on, a Kalman fit that was saved and is publishable replaces the curve. A fit the fitter refuses to save does not. Turning the switch on writes only the Auto-tune flag. If the current curve was imported, the switch asks you to confirm before it turns on. Cancel leaves it off.</p>
+<p><strong>Export</strong>, next to the vehicle profile, copies that vehicle's raw sessions, chains, curve, archived curves, Kalman model, shadow log, tank estimate, error chart, fills, gaps, Auto-tune flag, and the profile with the VIN removed, plus an English prompt and format note.</p>
+<p>Add these to a Torque display:</p>
+<table>
+<thead>
+<tr>
+<th>Name</th>
+<th>Short</th>
+<th>Unit</th>
+<th>ID</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>[FuelSmooth] Smoothed Fuel Level</td>
+<td>SmFuel</td>
+<td>%</td>
+<td>ffd001</td>
+</tr>
+<tr>
+<td>[FuelSmooth] Corrected</td>
+<td>Corr</td>
+<td>%</td>
+<td>ffd01e</td>
+</tr>
+<tr>
+<td>[FuelSmooth] Tank Est</td>
+<td>TankEst</td>
+<td>gal or L</td>
+<td>ffd01f</td>
+</tr>
+</tbody>
+</table>
+<p>Corrected is the curve of the smoothed level. Tank Est is the display size described above. A PID that is not written is left alone.</p>
+<p>When a stored Kalman file cannot be read, a notification is posted once. The title is <strong>Map refitting</strong>. The text is "Fuel Smoothing is refitting a map for %1$s. That fit reads 1:1 until its refit finishes." <code>%1$s</code> is the profile name. The gauge keeps using the curve already on disk.</p>
+</body>
+</html>
