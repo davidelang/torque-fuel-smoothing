@@ -67,6 +67,8 @@ The manual reader has two language actions:
 
 Published translations are static HTML on GitHub, so each language can show its own screenshots. Until a language has been photographed, its page points at the English image. The text skill does not invent screenshots and does not copy the English file into each language directory.
 
+`./tools/publish-manual` builds that site (the manual, its translations and the images they use) into a local `gh-pages` branch: a dry run by default, `--apply` commits and never pushes. It prints the push and GitHub Pages commands for David to run. Settings are optional `manual*` keys in `project.config`; `./tools/publish-manual --help` lists them.
+
 Stored screenshots are JPEG, maximum width 1080, quality about 75, metadata stripped. They are normal git files, not Git LFS. Full-resolution captures are not committed.
 
 Screenshot capture is a separate tool. It is not part of the translation build or `/update-translations`.

@@ -84,6 +84,7 @@ shared orch/verify-smudge
 shared hooks/post-checkout
 shared MULTI_AGENT_USER_INSTRUCTIONS.md
 shared README-multi-agent.md
+shared tools/publish-manual
 shared tools/upgrade-scan
 shared tools/upgrade-probe
 shared tools/upgrade-map.tsv

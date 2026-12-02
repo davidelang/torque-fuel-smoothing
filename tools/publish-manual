@@ -1,0 +1,643 @@
+#!/usr/bin/env python3
+"""publish-manual: turn an app's Markdown user manual into a GitHub Pages tree and commit it
+to a local gh-pages branch. It never pushes, never enables Pages, never touches DNS or a web
+server: it prints the commands for you to run.
+
+Run it from any worktree of the app (normally master/). Default mode is a DRY RUN: it renders
+into a scratch directory under the sandbox, compares with the current gh-pages branch and
+prints failures, warnings, the changes and the publish steps. Nothing in the repository is
+written.
+
+  tools/publish-manual               dry run
+  tools/publish-manual --apply       also commit the tree to the local gh-pages branch (no push)
+  tools/publish-manual --fetch       first fetch the remote's gh-pages (reads from GitHub, changes
+                                     only the remote-tracking branch) so the comparison is
+                                     against what is really published
+  tools/publish-manual --strict      warnings count as failures
+  tools/publish-manual --all         list every changed file and every warning
+  tools/publish-manual --allow-dirty with --apply, publish manual files that are not committed
+  tools/publish-manual --keep        keep the scratch tree and print where it is
+  tools/publish-manual --repo PATH   work on that checkout instead of the current directory
+
+Only the configured manual is published, never the rest of docs/. Settings live in the
+checkout's project.config (all optional):
+
+  manual=none               skip this project
+  manual_src=docs/user-manual   folder with the Markdown (default: docs/user-manual, else docs/manual)
+                            index.md is the front page, else manual.md. Other .md files become
+                            pages (a.md -> a.html). Images and other files they reference
+                            under this folder are copied; a link to another repo file outside it
+                            becomes a GitHub blob link.
+  manual_path=manual/       where the manual sits in the site ('' = site root). A site root
+                            page redirects there.
+  manual_i18n_dir=docs/i18n     translations: <dir>/<locale>/<manual_i18n_file> becomes
+  manual_i18n_file=user-manual.md   <manual_path><locale>/index.html (default values shown)
+  manual_domain=            custom domain: written to CNAME (this moves the WHOLE site's
+                            host to GitHub Pages; leave unset when the host serves other pages)
+  manual_branch=gh-pages    branch that holds the site
+  manual_remote=            remote to compare with and push to (default: push, else origin)
+  manual_lang=en            language of the main pages
+  manual_blob_ref=master    branch used in GitHub blob links for files outside the manual
+  sandbox_dir=...           scratch lives in <sandbox_dir>/tmp when that exists, else in
+                            <sandbox_dir>; removed at the end
+
+Exit status: 0 ok, 1 failures (or warnings with --strict), 2 usage.
+"""
+import argparse
+import html
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+
+LFS_MAGIC = b"version https://git-lfs.github.com/spec/"
+DEFAULT_SRC = ["docs/user-manual", "docs/manual"]
+MAX_LIST = 25
+
+CSS = """
+    :root { color-scheme: light dark; }
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; line-height: 1.5;
+      max-width: 52rem; margin: 0 auto; padding: 1rem 1.25rem 3rem; color: #111; background: #fafafa; }
+    @media (prefers-color-scheme: dark) {
+      body { color: #eee; background: #121212; } a { color: #8ab4f8; }
+      th, td { border-color: #444; } code { background: #2a2a2a; } pre { background: #1e1e1e; }
+      h2 { border-bottom-color: #444; } }
+    h1, h2, h3 { line-height: 1.25; } h1 { font-size: 1.75rem; }
+    h2 { font-size: 1.35rem; margin-top: 2rem; border-bottom: 1px solid #ccc; padding-bottom: .25rem; }
+    table { border-collapse: collapse; width: 100%; margin: 1rem 0; font-size: .95rem; }
+    th, td { border: 1px solid #ccc; padding: .4rem .55rem; vertical-align: top; }
+    th { background: rgba(0,0,0,.05); text-align: left; }
+    code { font-size: .9em; padding: .1em .3em; border-radius: 4px; background: #eee; }
+    pre { padding: .75rem; overflow: auto; border-radius: 8px; background: #f0f0f0; }
+    pre code { background: transparent; padding: 0; }
+    img { max-width: 100%; height: auto; border: 1px solid #333; border-radius: 8px; margin: 12px 0; }
+    hr { border: none; border-top: 1px solid #ccc; margin: 1.5rem 0; }
+    ul, ol { padding-left: 1.4rem; } .langs { font-size: .9rem; margin-bottom: 1rem; }
+"""
+
+
+class Fail(Exception):
+    pass
+
+
+def git(args, cwd, env=None, data=None, check=True):
+    e = None
+    if env:
+        e = dict(os.environ)
+        e.update(env)
+    p = subprocess.run(["git"] + args, cwd=str(cwd), env=e, input=data,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if check and p.returncode != 0:
+        raise Fail("git %s failed (%d): %s" % (" ".join(args[:2]), p.returncode,
+                                               p.stderr.decode("utf-8", "replace").strip()))
+    return p
+
+
+def gout(args, cwd, **kw):
+    return git(args, cwd, **kw).stdout.decode("utf-8", "replace").strip()
+
+
+def read_config(path):
+    cfg = {}
+    if not path.is_file():
+        return cfg
+    for line in path.read_text(encoding="utf-8").splitlines():
+        s = line.strip()
+        if not s or s.startswith("#") or "=" not in s:
+            continue
+        k, v = s.split("=", 1)
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        if v.startswith("@@"):
+            continue
+        cfg[k.strip()] = v
+    return cfg
+
+
+def clean_rel(value, what, allow_empty=False):
+    v = value.strip().strip("/")
+    if v == "" and allow_empty:
+        return ""
+    if not re.fullmatch(r"[A-Za-z0-9._+@-]+(/[A-Za-z0-9._+@-]+)*", v) or any(p in ("..", ".") for p in v.split("/")):
+        raise Fail("%s=%r must be a plain relative path (letters, digits, . _ - + @ and /; no ..)" % (what, value))
+    return v
+
+
+def is_pointer(head):
+    return head.startswith(LFS_MAGIC)
+
+
+class Page:
+    def __init__(self, src, out, kind, lang):
+        self.src, self.out, self.kind, self.lang = src, out, kind, lang
+
+
+class Builder:
+    def __init__(self, top, src_dir, src_rel, i18n_dir, site, mroot, mpath, blob_base, lang):
+        self.top, self.src_dir, self.src_rel = top, src_dir, src_rel
+        self.i18n_dir, self.site, self.mroot, self.mpath = i18n_dir, site, mroot, mpath
+        self.blob_base, self.lang = blob_base, lang
+        self.errors = []
+        self.pages, self.by_src, self.by_out, self.assets, self.locales = [], {}, {}, {}, []
+        self.warned = {}
+
+    # ---- discovery
+    def discover(self, i18n_file):
+        mds = []
+        for dp, dns, fns in os.walk(self.src_dir):
+            dns[:] = sorted(d for d in dns if not d.startswith("."))
+            for f in sorted(fns):
+                if f.endswith(".md"):
+                    mds.append(posixpath.relpath(Path(dp, f).as_posix(), self.src_dir.as_posix()))
+        names = set(mds)
+        outs = {}
+        for rel in mds:
+            d, f = posixpath.split(rel)
+            if f == "index.md":
+                out = posixpath.join(d, "index.html")
+            elif d == "" and f == "manual.md" and "index.md" not in names:
+                out = "index.html"
+            else:
+                out = posixpath.join(d, f[:-3] + ".html")
+            if out in outs:
+                self.errors.append("%s and %s both become %s" % (outs[out], rel, out))
+            outs[out] = rel
+            pg = Page(self.src_dir / rel, out, "main", self.lang)
+            self.pages.append(pg)
+            self.by_src[pg.src] = pg
+            self.by_out[Path(os.path.normpath(self.src_dir / out))] = pg
+        if "index.html" not in outs:
+            self.errors.append("%s has neither index.md nor manual.md at its top" % self.src_rel)
+        if self.i18n_dir is not None and self.i18n_dir.is_dir():
+            for d in sorted(self.i18n_dir.iterdir()):
+                f = d / i18n_file
+                if d.is_dir() and f.is_file():
+                    loc = d.name
+                    if (loc + "/index.html") in outs:
+                        self.errors.append("locale %s collides with a manual page" % loc)
+                        continue
+                    lang = loc
+                    if lang.startswith("b+"):
+                        lang = "-".join(lang[2:].split("+"))
+                    pg = Page(f, loc + "/index.html", "locale", lang)
+                    self.pages.append(pg)
+                    self.by_src[f] = pg
+                    self.locales.append(loc)
+
+    # ---- file handling
+    def check_pointer(self, path, label):
+        with open(path, "rb") as fh:
+            head = fh.read(200)
+        if is_pointer(head):
+            self.errors.append("%s is a Git LFS pointer, not the real file (run git lfs pull): %s" % (label, path))
+            return True
+        return False
+
+    def warn(self, msg, page=None):
+        # the same problem on many pages (every translation) is one warning naming the pages
+        self.warned.setdefault(msg, [])
+        if page is not None and self.label(page) not in self.warned[msg]:
+            self.warned[msg].append(self.label(page))
+
+    def collected_warnings(self):
+        out = []
+        for msg, labels in self.warned.items():
+            if not labels:
+                out.append(msg)
+            elif len(labels) == 1:
+                out.append("%s: %s" % (labels[0], msg))
+            else:
+                out.append("%s and %d more page(s): %s" % (labels[0], len(labels) - 1, msg))
+        return out
+
+    def asset_dest(self, found):
+        for root in (self.src_dir, self.i18n_dir):
+            if root is None:
+                continue
+            try:
+                return found.relative_to(root).as_posix()
+            except ValueError:
+                pass
+        return None
+
+    def take_asset(self, page, found):
+        dest = self.asset_dest(found)
+        if dest is None:
+            return None
+        self.assets[dest] = found
+        d = posixpath.dirname(page.out) or "."
+        return posixpath.relpath(dest, d)
+
+    # ---- URL rewriting
+    def process_url(self, u, kind, page):
+        if u == "" or u.startswith("#") or u.startswith("//"):
+            return u
+        parts = urllib.parse.urlsplit(u)
+        if parts.scheme:
+            if kind == "img" and parts.scheme in ("http", "https"):
+                marker = "/" + self.src_rel + "/"
+                i = parts.path.find(marker)
+                if i >= 0:
+                    rel = urllib.parse.unquote(parts.path[i + len(marker):])
+                    cand = Path(os.path.normpath(self.src_dir / rel))
+                    if cand.is_file():
+                        new = self.take_asset(page, cand)
+                        if new:
+                            return new
+                    self.warn("image %s points into the manual but %s does not exist" % (u, rel), page)
+            return u
+        if u.startswith("/"):
+            self.warn("absolute path link %s will not work under a project site" % u, page)
+            return u
+        path = urllib.parse.unquote(parts.path)
+        if path == "":
+            return u
+        frag = ("#" + parts.fragment) if parts.fragment else ""
+        cands = [Path(os.path.normpath(page.src.parent / path))]
+        if page.kind == "locale":
+            cands.append(Path(os.path.normpath(self.src_dir / path)))
+        found = next((c for c in cands if c in self.by_out or c.is_file()), None)
+        if found is None:
+            self.warn("%s %s does not exist" % ("image" if kind == "img" else "link target", u), page)
+            return u
+        tgt = self.by_out.get(found) or self.by_src.get(found)
+        if tgt is not None:
+            return posixpath.relpath(tgt.out, posixpath.dirname(page.out) or ".") + frag
+        new = self.take_asset(page, found)
+        if new is not None:
+            return new + frag
+        try:
+            relrepo = found.relative_to(self.top).as_posix()
+        except ValueError:
+            self.warn("%s points outside the repository" % u, page)
+            return u
+        if self.blob_base:
+            return self.blob_base + urllib.parse.quote(relrepo) + frag
+        self.warn("%s is outside the manual and there is no GitHub remote to link it to" % u, page)
+        return u
+
+    def label(self, page):
+        try:
+            return page.src.relative_to(self.top).as_posix()
+        except ValueError:
+            return str(page.src)
+
+    def rewrite(self, body, page):
+        def img(m):
+            return m.group(1) + html.escape(self.process_url(html.unescape(m.group(2)), "img", page), quote=True) + m.group(3)
+
+        def link(m):
+            return m.group(1) + html.escape(self.process_url(html.unescape(m.group(2)), "link", page), quote=True) + m.group(3)
+        body = re.sub(r'(<img\b[^>]*?\bsrc=")([^"]*)(")', img, body)
+        return re.sub(r'(<a\b[^>]*?\bhref=")([^"]*)(")', link, body)
+
+    # ---- rendering
+    def render(self, markdown):
+        for pg in self.pages:
+            if self.check_pointer(pg.src, "manual source"):
+                continue
+            text = pg.src.read_text(encoding="utf-8")
+            md = markdown.Markdown(extensions=["tables", "fenced_code", "toc", "sane_lists", "nl2br", "meta"],
+                                   extension_configs={"toc": {"permalink": False}})
+            body = md.convert(text)
+            body = self.rewrite(body, pg)
+            title = (getattr(md, "Meta", {}).get("title") or [None])[0]
+            if not title:
+                m = re.search(r"<h1[^>]*>(.*?)</h1>", body, re.S)
+                title = re.sub(r"<[^>]+>", "", m.group(1)).strip() if m else "Manual"
+            nav = self.lang_nav(pg)
+            doc = ('<!DOCTYPE html>\n<html lang="%s">\n<head>\n<meta charset="utf-8"/>\n'
+                   '<meta name="viewport" content="width=device-width, initial-scale=1"/>\n'
+                   '<title>%s</title>\n<style>%s</style>\n</head>\n<body>\n%s%s\n</body>\n</html>\n'
+                   % (html.escape(pg.lang), html.escape(html.unescape(title)), CSS, nav, body))
+            dest = self.mroot / pg.out
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(doc, encoding="utf-8")
+
+    def lang_nav(self, pg):
+        if not self.locales or (pg.kind == "main" and pg.out != "index.html"):
+            return ""
+        here = posixpath.dirname(pg.out) or "."
+        links = ['<a href="%s">%s</a>' % (html.escape(posixpath.relpath("index.html", here)), html.escape(self.lang))]
+        for loc in self.locales:
+            links.append('<a href="%s">%s</a>' % (html.escape(posixpath.relpath(loc + "/index.html", here)), html.escape(loc)))
+        return '<details class="langs"><summary>Languages</summary><p>%s</p></details>\n' % " &middot; ".join(links)
+
+    def copy_assets(self):
+        page_outs = {pg.out for pg in self.pages}
+        for dest, src in sorted(self.assets.items()):
+            if dest in page_outs:
+                self.warn("%s is not published: a page with that name is generated from the Markdown" % dest)
+                continue
+            if self.check_pointer(src, "image"):
+                continue
+            out = self.mroot / dest
+            out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(src, out)
+
+
+def github_slug(url):
+    m = re.search(r"github\.com[:/]+([^/]+)/([^/]+?)(?:\.git)?/?$", url)
+    return (m.group(1), m.group(2)) if m else None
+
+
+def site_files(site):
+    out = []
+    for dp, dns, fns in os.walk(site):
+        for f in fns:
+            out.append(posixpath.relpath(Path(dp, f).as_posix(), site.as_posix()))
+    return sorted(out)
+
+
+def tree_map(top, ref):
+    p = git(["ls-tree", "-r", "-z", "--full-tree", ref], top)
+    m = {}
+    for ent in p.stdout.split(b"\0"):
+        if not ent:
+            continue
+        meta, path = ent.split(b"\t", 1)
+        m[path.decode("utf-8")] = meta.split()[2].decode()
+    return m
+
+
+def file_shas(top, site, files):
+    if not files:
+        return {}
+    bad = [f for f in files if "\n" in f]
+    if bad:
+        raise Fail("file names with newlines cannot be published: %r" % bad[:3])
+    p = git(["hash-object", "--no-filters", "--stdin-paths"], site, data=("\n".join(str(site / f) for f in files) + "\n").encode("utf-8"))
+    shas = p.stdout.decode().split()
+    if len(shas) != len(files):
+        raise Fail("hash-object returned %d ids for %d files" % (len(shas), len(files)))
+    return dict(zip(files, shas))
+
+
+def ref_oid(top, ref):
+    p = git(["rev-parse", "--verify", "--quiet", ref + "^{commit}"], top, check=False)
+    return p.stdout.decode().strip() if p.returncode == 0 else None
+
+
+def scratch_base(top, cfg):
+    sb = cfg.get("sandbox_dir") or cfg.get("sandbox_path")
+    if not sb:
+        raise Fail("project.config has no sandbox_dir (scratch must live in the sandbox, never /tmp)")
+    d = Path(sb) if os.path.isabs(sb) else top / sb
+    if (d / "tmp").is_dir():
+        d = d / "tmp"
+    if not d.is_dir() or not os.access(d, os.W_OK):
+        raise Fail("sandbox dir %s is not a writable directory" % d)
+    return d
+
+
+def show_list(items, all_):
+    lim = None if all_ else MAX_LIST
+    for i, s in enumerate(items):
+        if lim is not None and i >= lim:
+            print("  ... and %d more (--all lists them)" % (len(items) - lim))
+            break
+        print("  " + s)
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="publish-manual", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--apply", action="store_true", help="commit the tree to the local gh-pages branch (no push)")
+    ap.add_argument("--fetch", action="store_true", help="fetch the remote gh-pages first (read only)")
+    ap.add_argument("--strict", action="store_true", help="warnings count as failures")
+    ap.add_argument("--all", action="store_true", help="list every change and warning")
+    ap.add_argument("--keep", action="store_true", help="keep the scratch tree")
+    ap.add_argument("--allow-dirty", action="store_true", help="with --apply, publish uncommitted manual files")
+    ap.add_argument("--repo", default=".", help="checkout to work on (default: current directory)")
+    args = ap.parse_args()
+    try:
+        return run(args)
+    except Fail as e:
+        print("FAILED: %s" % e, file=sys.stderr)
+        return 1
+
+
+def run(args):
+    repo = Path(args.repo).resolve()
+    top = Path(gout(["rev-parse", "--show-toplevel"], repo)).resolve()
+    cfg = read_config(top / "project.config")
+    if cfg.get("manual", "") == "none":
+        print("publish-manual: manual=none in project.config; nothing to publish.")
+        return 0
+    try:
+        import markdown
+    except ImportError:
+        raise Fail("BLOCKED: the python3 'markdown' module is not installed; this tool does not install anything")
+
+    src_rel = clean_rel(cfg["manual_src"], "manual_src") if cfg.get("manual_src") else next(
+        (c for c in DEFAULT_SRC if (top / c).is_dir()), None)
+    if not src_rel or not (top / src_rel).is_dir():
+        raise Fail("no manual found: %s is not a folder (looked for %s). Set manual_src= or manual=none in project.config"
+                   % (src_rel or "manual_src", ", ".join(DEFAULT_SRC)))
+    src_dir = (top / src_rel).resolve()
+    if top not in src_dir.parents:
+        raise Fail("manual_src resolves outside the checkout: %s" % src_dir)
+    mpath = clean_rel(cfg.get("manual_path", "manual/"), "manual_path", allow_empty=True)
+    branch = cfg.get("manual_branch", "gh-pages")
+    if git(["check-ref-format", "--branch", branch], top, check=False).returncode != 0:
+        raise Fail("manual_branch=%r is not a valid branch name" % branch)
+    domain = cfg.get("manual_domain", "")
+    if domain and not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?", domain):
+        raise Fail("manual_domain=%r is not a host name" % domain)
+    i18n_rel = clean_rel(cfg.get("manual_i18n_dir", "docs/i18n"), "manual_i18n_dir")
+    i18n_dir = (top / i18n_rel).resolve()
+    i18n_file = cfg.get("manual_i18n_file", "user-manual.md")
+    if "/" in i18n_file:
+        raise Fail("manual_i18n_file must be a file name")
+    lang = cfg.get("manual_lang", "en")
+    blob_ref = cfg.get("manual_blob_ref", "master")
+
+    remotes = gout(["remote"], top).split()
+    remote = cfg.get("manual_remote") or ("push" if "push" in remotes else ("origin" if "origin" in remotes else ""))
+    slug = None
+    if remote:
+        if remote not in remotes:
+            raise Fail("manual_remote=%s is not a remote of this repository (remotes: %s)" % (remote, " ".join(remotes) or "none"))
+        slug = github_slug(gout(["remote", "get-url", "--push", remote], top))
+    blob_base = "https://github.com/%s/%s/blob/%s/" % (slug[0], slug[1], urllib.parse.quote(blob_ref)) if slug else None
+
+    head = gout(["rev-parse", "--short", "HEAD"], top)
+    hbranch = gout(["rev-parse", "--abbrev-ref", "HEAD"], top)
+    mode = "APPLY" if args.apply else "DRY RUN"
+    print("publish-manual [%s]: %s (%s @ %s)" % (mode, top.name if top.name != "master" else top.parent.name, hbranch, head))
+
+    base = scratch_base(top, cfg)
+    scratch = Path(tempfile.mkdtemp(prefix="publish-manual.", dir=str(base)))
+    try:
+        return build_and_report(args, markdown, top, cfg, src_rel, src_dir, i18n_dir, i18n_file, mpath, branch,
+                                domain, lang, remote, remotes, slug, blob_base, scratch, head, hbranch)
+    finally:
+        if args.keep:
+            print("scratch tree kept: %s" % scratch)
+        else:
+            shutil.rmtree(scratch)
+
+
+def build_and_report(args, markdown, top, cfg, src_rel, src_dir, i18n_dir, i18n_file, mpath, branch,
+                     domain, lang, remote, remotes, slug, blob_base, scratch, head, hbranch):
+    errors, warnings = [], []
+    site = scratch / "site"
+    mroot = site / mpath if mpath else site
+    mroot.mkdir(parents=True)
+    b = Builder(top, src_dir, src_rel, i18n_dir, site, mroot, mpath, blob_base, lang)
+    b.discover(i18n_file)
+    if b.errors:
+        errors.extend(b.errors)
+    else:
+        b.render(markdown)
+        b.copy_assets()
+        errors.extend(b.errors)
+    warnings.extend(b.collected_warnings())
+
+    # site extras
+    (site / ".nojekyll").write_text("", encoding="utf-8")
+    if domain:
+        (site / "CNAME").write_text(domain + "\n", encoding="utf-8")
+    if mpath:
+        (site / "index.html").write_text(
+            '<!DOCTYPE html>\n<html><head><meta charset="utf-8"/><title>Manual</title>'
+            '<meta http-equiv="refresh" content="0; url=%s/"/><link rel="canonical" href="%s/"/></head>'
+            '<body><p><a href="%s/">Manual</a></p></body></html>\n' % (mpath, mpath, mpath), encoding="utf-8")
+
+    # source cleanliness
+    watch = [src_rel] + ([os.path.relpath(i18n_dir, top)] if b.locales else [])
+    dirty = gout(["status", "--porcelain", "--untracked-files=all", "--"] + watch, top).splitlines()
+    if dirty:
+        msg = "%d uncommitted change(s) in the manual source (%s); the site would not match a commit: %s" % (
+            len(dirty), ", ".join(watch), "; ".join(d.strip() for d in dirty[:3]) + (" ..." if len(dirty) > 3 else ""))
+        if args.apply and not args.allow_dirty:
+            errors.append(msg + " (commit them, or pass --allow-dirty)")
+        else:
+            warnings.append(msg)
+
+    # published state
+    local_ref, remote_ref = "refs/heads/" + branch, ("refs/remotes/%s/%s" % (remote, branch)) if remote else None
+    if args.fetch:
+        if not remote:
+            raise Fail("--fetch needs a remote; this repository has none")
+        ls = git(["ls-remote", "--exit-code", "--heads", remote, branch], top, check=False)
+        if ls.returncode == 0:
+            git(["fetch", "--no-tags", "--quiet", remote, "+refs/heads/%s:%s" % (branch, remote_ref)], top)
+        elif ls.returncode != 2:
+            raise Fail("could not read %s: %s" % (remote, ls.stderr.decode("utf-8", "replace").strip()))
+    local_oid = ref_oid(top, local_ref)
+    remote_oid = ref_oid(top, remote_ref) if remote_ref else None
+    if local_oid and remote_oid and local_oid != remote_oid:
+        if git(["merge-base", "--is-ancestor", remote_oid, local_oid], top, check=False).returncode == 0:
+            warnings.append("local %s is ahead of %s/%s: an earlier manual commit has not been pushed" % (branch, remote, branch))
+        elif git(["merge-base", "--is-ancestor", local_oid, remote_oid], top, check=False).returncode == 0:
+            errors.append("local %s is behind %s/%s; fast-forward it first: git update-ref %s %s"
+                          % (branch, remote, branch, local_ref, remote_oid))
+        else:
+            errors.append("local %s and %s/%s have diverged; resolve that first" % (branch, remote, branch))
+    base_oid = local_oid or remote_oid
+    base_name = ("local " + branch) if local_oid else (("%s/%s" % (remote, branch)) if remote_oid else None)
+    if slug is None:
+        warnings.append("no GitHub remote: the public URL and the push command are unknown (add a remote, or set manual_remote=)")
+    if remote and not args.fetch and not remote_oid:
+        warnings.append("no remote-tracking %s/%s here; it may exist on GitHub (use --fetch to compare with it)" % (remote, branch))
+
+    files = site_files(site)
+    new_map = file_shas(top, site, files)
+    old_map = tree_map(top, base_oid) if base_oid else {}
+    added = [f for f in files if f not in old_map]
+    removed = [f for f in sorted(old_map) if f not in new_map]
+    changed = [f for f in files if f in old_map and old_map[f] != new_map[f]]
+    same = len(files) - len(added) - len(changed)
+
+    # ---- report
+    if args.strict and warnings:
+        errors.extend("(--strict) " + w for w in warnings)
+    print()
+    if errors:
+        print("FAILURES (%d)" % len(errors))
+        show_list(["- " + e for e in errors], True)
+    if warnings:
+        print("WARNINGS (%d)" % len(warnings))
+        show_list(["- " + w for w in warnings], args.all)
+    if not errors and not warnings:
+        print("No failures, no warnings.")
+    print()
+    nbytes = sum((site / f).stat().st_size for f in files)
+    print("Manual:    %s -> site %s  (%d pages, %d other files, %d translation(s))" % (
+        src_rel, (mpath + "/") if mpath else "/", len(b.pages), len(b.assets), len(b.locales)))
+    print("Site tree: %d files, %.0f KiB%s%s" % (len(files), nbytes / 1024.0,
+                                                 ", CNAME " + domain if domain else "",
+                                                 ", root redirect to " + mpath + "/" if mpath else ""))
+    print("Compared:  %s" % (("%s (%s)" % (base_name, base_oid[:9])) if base_oid else "nothing yet: first publish (the branch will be a new orphan)"))
+    print("Changes:   +%d added, ~%d changed, -%d removed, %d unchanged" % (len(added), len(changed), len(removed), same))
+    show_list(["A " + f for f in added] + ["M " + f for f in changed] + ["D " + f for f in removed], args.all)
+    if slug:
+        host = domain or ("%s.github.io/%s" % (slug[0].lower(), slug[1]))
+        print("Public URL: https://%s/%s" % (host, (mpath + "/") if mpath else ""))
+    print()
+
+    committed = None
+    if errors:
+        print("Result: FAILED, nothing committed." if args.apply else "Result: FAILED.")
+        return 1
+    if args.apply:
+        if not (added or changed or removed):
+            print("Result: %s is already up to date; nothing to commit." % (base_name or branch))
+        else:
+            committed = commit_tree(top, site, scratch, files, new_map, branch, local_ref, base_oid, local_oid, src_rel, head, hbranch, len(b.pages))
+            print("Result: committed %s on local branch %s (%d files). NOT pushed." % (committed[:9], branch, len(files)))
+    else:
+        print("Result: dry run only; nothing written. Re-run with --apply to commit the tree to local %s (no push)." % branch)
+
+    print_steps(top, remote, slug, branch, domain, mpath, args.apply)
+    return 0
+
+
+def commit_tree(top, site, scratch, files, new_map, branch, local_ref, base_oid, local_oid, src_rel, head, hbranch, npages):
+    common = gout(["rev-parse", "--path-format=absolute", "--git-common-dir"], top)
+    env = {"GIT_DIR": common, "GIT_WORK_TREE": str(site), "GIT_INDEX_FILE": str(scratch / "index.tmp")}
+    git(["add", "-A", "-f", "."], site, env=env)
+    tree = gout(["write-tree"], site, env=env)
+    got = tree_map(top, tree)
+    if got != new_map:
+        bad = [f for f in new_map if got.get(f) != new_map[f]][:3]
+        raise Fail("the committed tree differs from the built files (a git attribute or filter changed the content): %s" % ", ".join(bad))
+    msg = "Publish manual from %s %s (%s, %d pages, %d files)" % (hbranch, head, src_rel, npages, len(files))
+    cmd = ["commit-tree", tree, "-m", msg]
+    if base_oid:
+        cmd += ["-p", base_oid]
+    commit = gout(cmd, top)
+    git(["update-ref", "-m", "publish-manual", local_ref, commit, local_oid or ""], top)
+    return commit
+
+
+def print_steps(top, remote, slug, branch, domain, mpath, applied):
+    print("Publish steps (you run these; this tool never does):")
+    if not applied:
+        print("  (after --apply has committed the tree)")
+    if not remote:
+        print("  No remote is configured. Create the GitHub repo, add it as a remote, then re-run.")
+        return
+    print("  1. Push the branch:")
+    print("       git -C %s push %s %s" % (top, remote, branch))
+    if not slug:
+        print("  2. The %s remote is not on github.com: Pages needs a GitHub repository." % remote)
+        return
+    o, r = slug
+    print("  2. One time per repo, enable Pages from that branch (fails with 'already exists' once it is on; use PUT then):")
+    print("       gh api -X POST repos/%s/%s/pages -f 'source[branch]=%s' -f 'source[path]=/'" % (o, r, branch))
+    if domain:
+        print("  3. One time, set the custom domain (the CNAME file is already in the tree), after the DNS record exists:")
+        print("       gh api -X PUT repos/%s/%s/pages -f cname=%s" % (o, r, domain))
+    print("  Check:  gh api repos/%s/%s/pages --jq .html_url,.status" % (o, r))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

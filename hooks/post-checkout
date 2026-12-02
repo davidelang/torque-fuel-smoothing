@@ -1,5 +1,5 @@
 #!/bin/bash
-# post-checkout hook — install as .git/hooks/post-checkout (chmod 775)
+# post-checkout hook — install as .git/hooks/post-checkout (must be executable; 0755 is enough)
 #
 # Checkout must NOT:
 #   - run fix-perms / fix-perms --all (or legacy whole-tree set-*-perms)
