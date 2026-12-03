@@ -28,7 +28,10 @@
 # roles/<role>.md at the worktree root, which the dispatcher passes as --rules itself.
 # The wrapper passes the project's run parameters as options:
 #   every role  -N <node> -l orch/dispatch-launch-hook -c <pin>/channel -C <worktree>
-#   coder       --done-tag builds
+#   coder       the done check (dc_done_args): --done-cmd orch/done-check when the pinned
+#               dispatcher has --done-cmd, else (a pin without it) --done-tag <this
+#               branch's builds tag> (orch/get-builds-tag.sh --name, read once at start),
+#               none without build_app. A --done-tag or --done-cmd of your own replaces it.
 #               --retry-effort <roles.config executor retry_effort>
 #               --failure-log-dir <sandbox>/implementation-failure-logs
 # Message verbs (replies, the coder -> reviewer REVIEW arrow) are the diag's.
@@ -120,8 +123,28 @@ DC_ROOT="$(cd "$GROK_LAUNCHER_DIR" && pwd)"
 DC_PIN="$DC_ROOT/third_party/agent-coordination-tickets/artifact"
 DC_DISPATCH="$DC_PIN/dispatch/dispatch"
 DC_HOOK="$DC_ROOT/orch/dispatch-launch-hook"
-# The tag ./build_app moves to the commit it built (orch/reset-to-builds.sh resets to it).
-DC_DONE_TAG=builds
+
+# dc_done_args: DC_DONE_ARGS, the coder's done check for the dispatcher.
+#   Pinned dispatcher lists --done-cmd in its --help: --done-cmd <worktree>/orch/done-check,
+#   run after every executor session, so the branch and the NO BUILD case (build_app committed
+#   docs/rules only and left the builds tag on the last build) are judged per job.
+#   Otherwise (a pin from before --done-cmd): --done-tag <name>, the name from
+#   orch/get-builds-tag.sh --name (builds on master, <branch>/builds elsewhere; the tag need not
+#   exist yet), fixed for the life of this watcher. Restart the watcher after the worktree
+#   changes branch. A docs/rules-only plan then ends not done although it is (the tag stays on
+#   the last build); ./orch/done-check says so. No build_app/commit-build here: no tag check.
+dc_done_args() {
+  local help name
+  DC_DONE_ARGS=()
+  help="$("$DC_DISPATCH" --help)" || dc_die "$DC_DISPATCH --help failed (the reason is above)"
+  if grep -q -- '--done-cmd' <<<"$help"; then
+    [[ -x "$DC_ROOT/orch/done-check" ]] || dc_die "orch/done-check missing or not executable in $DC_ROOT"
+    DC_DONE_ARGS=(--done-cmd "$DC_ROOT/orch/done-check")
+  elif [[ -e "$DC_ROOT/build_app" || -e "$DC_ROOT/commit-build" ]]; then
+    name="$(cd "$DC_ROOT" && ./orch/get-builds-tag.sh --name)" || dc_die "orch/get-builds-tag.sh --name failed in $DC_ROOT (the reason is above)"
+    DC_DONE_ARGS=(--done-tag "$name")
+  fi
+}
 # Wiring comes from project.config, read at run time as grok-launch-common.sh does.
 dc_load_project_config "$DC_ROOT"
 case "$WRAPPER_ROLE" in
@@ -149,12 +172,14 @@ Wrapper options:
                     still applies (AGENT_LANDLOCK_DISABLE=1 turns it off).
   -h, --help        this help, then the dispatcher's
 
-Defaults the wrapper adds (any of them may be given again to override), all found
+Defaults the wrapper adds (any of them may be given again to override; a --done-tag or
+--done-cmd of your own replaces the wrapper's done check), all found
 from this worktree at run time:
   -N $WRAPPER_ROLE  -l orch/dispatch-launch-hook  -c <pin>/artifact/channel  -C <this worktree>
 U
   [[ "$WRAPPER_BACKEND" == antigravity ]] && echo "  -b antigravity  -m '${WRAPPER_MODEL:-}'   (agy: no turn cap; the model name carries the effort)"
-  [[ "$WRAPPER_ROLE" == coder ]] && echo "  --done-tag $DC_DONE_TAG  --retry-effort <roles.config executor retry_effort>  --failure-log-dir <sandbox>/implementation-failure-logs"
+  [[ "$WRAPPER_ROLE" == coder ]] && echo "  --done-cmd orch/done-check (or, for a pin without it, --done-tag <branch's builds tag, read at start>)
+  --retry-effort <roles.config executor retry_effort>  --failure-log-dir <sandbox>/implementation-failure-logs"
   echo
   if [[ -x "$DC_DISPATCH" ]]; then echo "Dispatcher options:"; "$DC_DISPATCH" --help; fi
 }
@@ -193,11 +218,11 @@ dc_switch_user() {
 }
 
 dispatch_wrapper_main() {
-  local parsed diag="" yes=0 plan=0 as_me=0 dry=0 def branch ans
+  local parsed diag="" yes=0 plan=0 as_me=0 dry=0 done_given=0 def branch ans
   local -a fwd=() defaults=() orig=("$@")
   parsed=$(getopt -n "$DC_PROG" -o d:yUr:l:p:f:R:1kN:C:b:m:e:t:T:u:w:c:L:nvh \
     -l diag:,yes,as-me,role:,launch:,plan:,from-step:,range:,once,redo-claimed,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
-    -l agent-bin:,done-tag:,retry-effort:,failure-log-dir:,review-timeout: \
+    -l agent-bin:,done-tag:,done-cmd:,retry-effort:,failure-log-dir:,review-timeout: \
     -- "$@") || { echo "usage: $DC_PROG [-d DIAG | -y] [-U] [dispatcher options]  (-h for help)" >&2; exit 2; }
   eval set -- "$parsed"
   while true; do
@@ -208,7 +233,8 @@ dispatch_wrapper_main() {
       -r|--role) dc_die "the role is fixed by the wrapper ($DC_ROLE); run the run-script-$WRAPPER_BACKEND-* for another role" ;;
       -h|--help) dc_usage; exit 0 ;;
       -p|--plan) plan=1; fwd+=("$1" "$2"); shift 2 ;;
-      -l|--launch|-f|--from-step|-R|--range|-N|--node|-C|--worktree|-b|--backend|-m|--model|-e|--effort|-t|--max-turns|-T|--timeout|-u|--rules|-w|--review-launch|-c|--channel|-L|--log-dir|--agent-bin|--done-tag|--retry-effort|--failure-log-dir|--review-timeout)
+      --done-tag|--done-cmd) done_given=1; fwd+=("$1" "$2"); shift 2 ;;
+      -l|--launch|-f|--from-step|-R|--range|-N|--node|-C|--worktree|-b|--backend|-m|--model|-e|--effort|-t|--max-turns|-T|--timeout|-u|--rules|-w|--review-launch|-c|--channel|-L|--log-dir|--agent-bin|--retry-effort|--failure-log-dir|--review-timeout)
         fwd+=("$1" "$2"); shift 2 ;;
       -n|--dry-run) dry=1; fwd+=("$1"); shift ;;
       -1|--once|-k|--redo-claimed|-v|--verbose) fwd+=("$1"); shift ;;
@@ -249,7 +275,11 @@ dispatch_wrapper_main() {
     if [[ -n "${WRAPPER_MODEL:-}" ]]; then defaults+=(-m "$WRAPPER_MODEL"); fi
   fi
   if [[ "$DC_ROLE" == executor ]]; then
-    defaults+=(--done-tag "$DC_DONE_TAG"
+    # An explicit --done-tag or --done-cmd replaces the wrapper's done check: the dispatcher
+    # refuses both together.
+    DC_DONE_ARGS=()
+    if [[ $done_given == 0 ]]; then dc_done_args; fi
+    defaults+=(${DC_DONE_ARGS[@]+"${DC_DONE_ARGS[@]}"}
       --failure-log-dir "$(dc_sandbox_dir "$DC_ROOT")/implementation-failure-logs")
     local re; re="$(dc_role_cfg "$DC_ROOT" executor retry_effort)"
     if [[ -n "$re" ]]; then defaults+=(--retry-effort "$re"); fi

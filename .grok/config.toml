@@ -33,6 +33,7 @@ rules = [
   { action = "allow", tool = "bash", pattern = "./orch/todo-append*" },
   { action = "allow", tool = "bash", pattern = "./orch/todo-close*" },
   { action = "allow", tool = "bash", pattern = "./orch/get-builds-tag.sh*" },
+  { action = "allow", tool = "bash", pattern = "./orch/done-check*" },
   { action = "allow", tool = "bash", pattern = "./orch/reset-to-builds.sh*" },
   { action = "allow", tool = "bash", pattern = "./generate_pr.sh*" },
   { action = "allow", tool = "bash", pattern = "./orch/prepare-pr-rewrite*" },

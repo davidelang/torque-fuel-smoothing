@@ -1,0 +1,112 @@
+#!/usr/bin/env bash
+#
+# done-check: is the work in this checkout finished the way the Commit line finishes it?
+#
+#   ./orch/done-check        one line on stdout, 'DONE <why>' (exit 0) or 'NOT DONE <why>' (exit 1)
+#
+# The executor runs it before it reports STATUS: SUCCESS, and run-script-*-coder hands it to
+# the pinned dispatcher as the per-job done check (--done-cmd, run after every executor session;
+# for a pin from before --done-cmd the wrapper passes this branch's tag name as --done-tag,
+# fixed when the watcher starts).
+#
+# Done means, all read at the moment it runs (the branch included, so a worktree that moved to
+# another branch is judged on the new one):
+#   1. No tracked file differs from HEAD (staged or not). A bare ./build_app (no message, no
+#      paths) commits nothing, so edits left behind are never done. Untracked files do not count.
+#   2. A checkout without ./build_app or ./commit-build commits with git directly (Build type
+#      makefile or none): it has no builds tag, so 1 is all there is.
+#   3. Otherwise this branch's builds tag (./orch/get-builds-tag.sh --name: builds on master,
+#      <branch>/builds elsewhere) must exist and either point at HEAD, or be an ancestor of HEAD
+#      with every commit since it NO BUILD: ./build-skip (next to build_app; android-gradle)
+#      decides, exactly as build_app did when it committed without running Gradle and left the
+#      tag on the last build. project.config build_skip=off turns that second case off, as it
+#      does in build_app. Without ./build-skip the tag must be on HEAD.
+# It never moves a tag, builds, or writes anything. Exit 2: usage or a git/build-skip error.
+set -euo pipefail
+
+PROG=done-check
+USAGE_LINE="usage: ./orch/done-check [-h]"
+usage() {
+  cat <<EOF
+$USAGE_LINE
+
+Print DONE (exit 0) or NOT DONE (exit 1) for this checkout: tracked changes are
+committed, and this branch's builds tag is on HEAD or only NO BUILD commits follow it.
+
+options:
+  -h, --help  show this help message and exit
+
+Details: the comment at the top of ./orch/done-check.
+EOF
+}
+if ! parsed=$(getopt -q -o h -l help -- "$@"); then
+  echo "$USAGE_LINE" >&2
+  echo "$PROG: error: unrecognized arguments: $*" >&2
+  exit 2
+fi
+eval set -- "$parsed"
+while true; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+  esac
+done
+if [ $# -gt 0 ]; then
+  echo "$USAGE_LINE" >&2
+  echo "$PROG: error: unrecognized arguments: $*" >&2
+  exit 2
+fi
+
+err() { echo "$PROG: ERROR: $*" >&2; exit 2; }
+root=$(git rev-parse --show-toplevel) || err "not inside a git worktree"
+cd "$root"
+head=$(git rev-parse --verify 'HEAD^{commit}') || err "this checkout has no commit"
+
+# 1. Tracked changes (index or worktree) against HEAD.
+dirty=$(git status --porcelain --untracked-files=no) || err "git status failed"
+if [ -n "$dirty" ]; then
+  paths=$(printf '%s\n' "$dirty" | cut -c4- | tr '\n' ' ' | sed 's/ $//')
+  echo "NOT DONE tracked changes are not committed: $paths (finish with the project-facts.md Commit line: ./build_app <flags> \"<message>\" <every changed path>)"
+  exit 1
+fi
+
+# 2. No builds tag in a checkout that commits with git directly.
+if [ ! -e build_app ] && [ ! -e commit-build ]; then
+  echo "DONE tree clean at ${head:0:12}; no build_app or commit-build here, so no builds tag"
+  exit 0
+fi
+
+# 3. The builds tag.
+tag=$(./orch/get-builds-tag.sh --name) || err "orch/get-builds-tag.sh --name failed (see above)"
+if ! tagc=$(git rev-parse -q --verify "refs/tags/$tag^{commit}"); then
+  echo "NOT DONE no '$tag' tag yet: nothing on this branch was built (finish with the project-facts.md Commit line)"
+  exit 1
+fi
+if [ "$tagc" = "$head" ]; then
+  echo "DONE '$tag' is on HEAD ${head:0:12}"
+  exit 0
+fi
+if ! git merge-base --is-ancestor "$tagc" "$head"; then
+  echo "NOT DONE '$tag' (${tagc:0:12}) is not an ancestor of HEAD ${head:0:12}"
+  exit 1
+fi
+skip_mode=""
+if [ -f project.config ]; then
+  skip_mode=$(sed -n 's/^build_skip=//p' project.config | head -1 | tr -d '\r')
+fi
+if [ ! -x build-skip ] || [ "$skip_mode" = off ]; then
+  why="no ./build-skip in this checkout"
+  if [ "$skip_mode" = off ]; then why="project.config build_skip=off"; fi
+  echo "NOT DONE '$tag' is at ${tagc:0:12}, not on HEAD ${head:0:12} ($why, so every commit is built)"
+  exit 1
+fi
+decision=$(PYTHONDONTWRITEBYTECODE=1 ./build-skip decide "refs/tags/$tag") || err "./build-skip decide refs/tags/$tag failed (see above)"
+case "$decision" in
+  "SKIP "*)
+    echo "DONE '$tag' is at ${tagc:0:12}; every commit since it to HEAD ${head:0:12} is NO BUILD (${decision#SKIP })"
+    exit 0 ;;
+  "BUILD "*)
+    echo "NOT DONE '$tag' is at ${tagc:0:12}, not on HEAD ${head:0:12}, and HEAD needs a build (${decision#BUILD })"
+    exit 1 ;;
+  *) err "./build-skip decide printed '$decision' (expected SKIP or BUILD)" ;;
+esac

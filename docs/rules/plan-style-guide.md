@@ -59,6 +59,10 @@ Context · Recommended Approach · Critical Files (map) · Existing utilities ·
 - **Fewest phases.** Phases order the work; they are not commit or build points. One file → usually one phase. Docs last. Do not add phases so you hit ~3–8.
 - **Self-contained.** Executor re-reads this file + role pack only. Do not require memory of the last CODE LANDED plan. One sentence of prior-cycle context is enough. Behavior that must stay true lives in the project's spec and policy docs and tests (project-facts.md points to them); cite those by path instead of restating them.
 
+## Finish
+
+Every plan ends the STANDARD BLOCK way: one finish with the project-facts.md Commit line, `./build_app <flags> "<message>" <every path the change touched>`, which commits those paths and then builds, and `./orch/done-check` prints DONE. Do not restate it. Never tell the coder to run the bare Build line or `./build_app` without a message and paths: that commits nothing, and with a dirty tree it is not a finish.
+
 ## Shared values
 
 For each value the plan writes, list every other path that writes or reads it. Include drafts, an open editor, and a load that started before the write. For each path, state the end result. The reviewer checks this list on the first pass.
@@ -85,7 +89,8 @@ Callers, routes, `NavHost` arguments, and tests of a changed name are part of th
 - Restating landed behavior or "keep" rules from earlier plans (cite the spec, policy doc, or test by path)
 - Code for the coder to paste in, or transcripts of current code
 - The same change stated in Aim, Phases, and Acceptance
-- `./build_app @file` syntax in plan text
+- `./build_app @file` syntax in plan text, or a bare `./build_app <flags>` (no message, no paths) as a step
+- Edits to `third_party/<lib>/` (artifact, src or a vendored tree) by hand. A pinned library is fixed upstream; a pin-bump plan brings it in. Put the upstream change in a request to the library's owner, not in a phase
 - Success lines that require discovering paths (“every native-null fallback”)
 - A log line paired with "no commit" or "clean tree"
 - Replacing, deleting, or resetting `ENGINEERING_LOG.md`

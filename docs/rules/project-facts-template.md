@@ -13,7 +13,8 @@ This is shared knowledge for every agent working on the project: a map of what i
 - **Standard build:** debug
 - **Test build:** qa | instrumentation:<variant> | none
 - **Unit tests:** testDebugUnitTest (android-gradle, optional; when present, those tasks; else one default variant). build_app runs them only with `--unit-test`, once, not per ABI.
-- Build: `./build_app --standard --unit-test` (add `--test` unless Test build is none; never `--play`).
+- Build: `./build_app --standard --unit-test` (add `--test` unless Test build is none; never `--play`). These are the flags; alone it commits nothing.
+- Commit: `./build_app <the Build flags> "<message>"|@<msg_file> <every changed path>` commits exactly those paths, builds, and moves this branch's builds tag (`./orch/get-builds-tag.sh`). This is the only finish; `./orch/done-check` then prints DONE. Do not push.
 
 ## Testing
 Project-wide capabilities: unit=<yes/no cmd> emulator=<yes/no> device=<yes/no> vehicle-only=<list>.

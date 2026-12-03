@@ -70,16 +70,22 @@ diag_body_lines() {
 }
 
 # fill_body DIAG VERB OUT   (fields from the assoc array F)
-# Literal lines are copied; each 'KEY: <...>' line takes F[KEY] (or 'none').
+# Literal lines are copied; each 'KEY: <...>' line takes F[KEY] (or 'none'). A value of several lines
+# (the round lines of a FAILURE REASON) is the first line after 'KEY: ' and the others indented by two
+# spaces, so no line of a value can be read as a 'KEY: value' line of its own.
 fill_body() {
-  local diag="$1" verb="$2" out="$3" line k v n=0
+  local diag="$1" verb="$2" out="$3" line k v n=0 more l
   local re='^([A-Za-z0-9_-]+):[[:space:]]*<.*>$'
   : >"$out"
   while IFS= read -r line; do
     n=$((n + 1))
     if [[ "$line" =~ $re ]]; then
-      k="${BASH_REMATCH[1]}"; v="${F[$k]:-none}"; v="${v//$'\n'/ }"
-      printf '%s: %s\n' "$k" "$v" >>"$out"
+      k="${BASH_REMATCH[1]}"; v="${F[$k]:-none}"
+      printf '%s: %s\n' "$k" "${v%%$'\n'*}" >>"$out"
+      if [[ "$v" == *$'\n'* ]]; then
+        more="${v#*$'\n'}"
+        while IFS= read -r l; do printf '  %s\n' "$l" >>"$out"; done <<<"$more"
+      fi
     else
       printf '%s\n' "$line" >>"$out"
     fi

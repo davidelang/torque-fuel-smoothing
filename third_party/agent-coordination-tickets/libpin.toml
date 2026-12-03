@@ -1,8 +1,8 @@
 name = "agent-coordination-tickets"
 git_https = "https://github.com/davidelang/agent-coordination-tickets.git"
 git_ssh = "git@github.com:davidelang/agent-coordination-tickets.git"
-git_sha = "074b4a42d4df7d21d2af23e04ffe45acd83d0093"
-git_describe = "074b4a4"
+git_sha = "d9abfd10cab2b181bb2a1a67b27c0f19c3d5c979"
+git_describe = "d9abfd1"
 track_branch = "master"
 reproducible = true
 build_time = "minutes"
@@ -15,7 +15,7 @@ consumer_note = "Channel handoff tools. The built go/channel is committed as art
 # Static Go binary (CGO_ENABLED=0, -trimpath, -buildvcs=false: same bytes from any checkout): committed, so a new worktree needs no library checkout.
 path = "artifact/channel"
 from = "src/go/channel"
-sha256 = "66e63404aa42259255eb0165d52bccd0dc752d30abd72bda2a559faec33ef93e"
+sha256 = "52c0d9f1135645dc1f6ee1c296b3c68b77743f004a1ebc1e1e6bd546e1df0b01"
 
 # dispatch/: the headless dispatcher (docs/dispatch.md upstream). Plain copies of source files, no build;
 # they keep their layout under artifact/dispatch/ because dispatch/dispatch finds the rest from its own path.
@@ -38,7 +38,7 @@ sha256 = "8ea9ac0a98993326f3aa11f25cc4977233dd2c25b4f3173bfe58735f62276ade"
 [[artifact]]
 path = "artifact/dispatch/dispatch"
 from = "src/dispatch/dispatch"
-sha256 = "cbd467997ba5156dff27f617c54a75958ae03df68f6a7b0787def066274c1821"
+sha256 = "97865153ac88b34046cb11f9745c43b59428153e4ea5c708d12a488c3326e673"
 
 [[artifact]]
 path = "artifact/dispatch/hooks/direct"
@@ -48,12 +48,12 @@ sha256 = "d998cf6cd006361a77d771084569563ab5b54bffef92e5824b96916fa611da77"
 [[artifact]]
 path = "artifact/dispatch/lib/common.sh"
 from = "src/dispatch/lib/common.sh"
-sha256 = "98081b04c25bea808a95e1513a6c5bfb7d79fa8d4c238a5555441356a5084f28"
+sha256 = "3379ade83616b00a1406dc2be6d2ab25f0f8c8819baab83b2bf6e9306afbfa95"
 
 [[artifact]]
 path = "artifact/dispatch/roles/executor.md"
 from = "src/dispatch/roles/executor.md"
-sha256 = "ad1e50a42a4e3bf5156a629922e1670e2f6af7f19918c1536d63f8ed04161f9c"
+sha256 = "b21accd7fbbc1a1a1638ff31c262b03f26db862a5df4921c481b8687fa9c7279"
 
 [[artifact]]
 path = "artifact/dispatch/roles/reviewer.md"

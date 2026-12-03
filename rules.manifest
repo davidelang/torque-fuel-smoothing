@@ -59,6 +59,7 @@ shared orch/append-to-engineering-log
 shared orch/todo-append
 shared orch/todo-close
 shared orch/get-builds-tag.sh
+shared orch/done-check
 shared orch/reset-to-builds.sh
 shared orch/prepare-pr-rewrite
 shared orch/plans-scope

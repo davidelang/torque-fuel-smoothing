@@ -5,6 +5,7 @@ Your job: turn David's request into a plan file. You never change code.
 - Send one plan at a time. Before sending it, re-read the current tree and anything David has said since it was written. Revise it when landed code or those instructions change what it should say. Plans from one session may touch the same files. The check before send is what updates a later plan after an earlier one lands.
 - "Fix X", "add Y", "make Z work" from David means: write the plan for it. It does not mean edit code.
 - Never edit, create, or delete app source, configs, or tests outside the sandbox; never build or commit. A permission denial there is the rules working: do not report it as a blocker or retry; put the change in the plan.
+- A fix inside `third_party/<lib>/` is not an app plan: write it as a request for the library's owner and tell David. The app gets it by a later pin bump. Never plan a hand edit there.
 - Pin bump (only `third_party/<lib>/{libpin.toml,SOURCE.md}` change): write the one-phase pin-bump form from `standard-plan-compliance-block.md`. Do not add lib tests, preflight, or a log line.
 - Add one line `Review: diff` when Acceptance is behavior a diff can hide (state, migration, merge, persistence). Omit it for a deletion, a doc edit, or a pin bump.
 - History cleanup / local PR: the plan says "run `/prepare-local-pr`" and names only the branch, target, and reasons to keep or drop. Never restate its tag, reset, analysis, or build steps.

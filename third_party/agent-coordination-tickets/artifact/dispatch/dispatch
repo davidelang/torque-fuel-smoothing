@@ -47,8 +47,15 @@ Agent:
 
 Executor:
   --done-tag TAG           a tag that must be on HEAD for the job to be done (e.g. builds)
+  --done-cmd CMD           a command that decides done, in place of --done-tag (not both). Run
+                           from the worktree, no arguments, at every done check (after a session
+                           that replied SUCCESS and committed), with DISPATCH_JOB_BASE (the job's
+                           base commit) in the environment. Exit 0: done. Exit 1: not done, line 1
+                           of its stdout is the reason. Any other exit: ERROR (line 1 of its
+                           stderr), the job ends BLOCKED, no retry
   --retry-effort LEVEL     effort for the one retry after a session that ended not done
-  --failure-log-dir DIR    also copy review-history.md here when a job goes back
+  --failure-log-dir DIR    when a job ends FAILURE, write its reason (the round lines) here as
+                           DATE-PLAN-rounds.md, and copy review-history.md as DATE-PLAN-reviews.md
   --review-timeout SEC     wait for a channel review verdict (default 3600)
 
 Other:
@@ -81,11 +88,11 @@ U
 # ---------------------------------------------------------------- options
 ROLE=""; DIAG=""; PLAN=""; FROM_STEP=""; RANGE_ARG=""; ONCE=0; REDO_CLAIMED=0
 DRY=0; VERBOSE=0; WORKTREE=""; REVIEW_LAUNCH=""; LOG_DIR=""
-DONE_TAG=""; RETRY_EFFORT=""; FAILURE_LOG_DIR=""; REVIEW_TIMEOUT=3600; AGENT_BIN=""
+DONE_TAG=""; DONE_CMD=""; DONE_CMD_GIVEN=0; RETRY_EFFORT=""; FAILURE_LOG_DIR=""; REVIEW_TIMEOUT=3600; AGENT_BIN=""
 REVIEW_VERB=REVIEW
 parsed=$(getopt -n "$PROG" -o d:r:l:p:f:R:1kN:C:b:m:e:t:T:u:w:c:L:nvh \
   -l diag:,role:,launch:,plan:,from-step:,range:,once,redo-claimed,node:,worktree:,backend:,model:,effort:,max-turns:,timeout:,rules:,review-launch:,channel:,log-dir:,dry-run,verbose,help \
-  -l agent-bin:,done-tag:,retry-effort:,failure-log-dir:,review-timeout: \
+  -l agent-bin:,done-tag:,done-cmd:,retry-effort:,failure-log-dir:,review-timeout: \
   -- "$@") || { echo "usage: dispatch -d DIAG -r ROLE [-l HOOK] [options]  (-h for help)" >&2; exit 2; }
 eval set -- "$parsed"
 while true; do
@@ -109,6 +116,7 @@ while true; do
     -w|--review-launch) REVIEW_LAUNCH="$2"; shift 2 ;;
     --agent-bin) AGENT_BIN="$2"; shift 2 ;;
     --done-tag) DONE_TAG="$2"; shift 2 ;;
+    --done-cmd) DONE_CMD="$2"; DONE_CMD_GIVEN=1; shift 2 ;;
     --retry-effort) RETRY_EFFORT="$2"; shift 2 ;;
     --failure-log-dir) FAILURE_LOG_DIR="$2"; shift 2 ;;
     --review-timeout) REVIEW_TIMEOUT="$2"; shift 2 ;;
@@ -121,7 +129,14 @@ while true; do
   esac
 done
 [[ $# -eq 0 ]] || die "unexpected argument: $1 (-h for help)"
+[[ $DONE_CMD_GIVEN == 0 || "$DONE_CMD" =~ [^[:space:]] ]] || die "--done-cmd needs a command"
+[[ -n "$DONE_TAG" && $DONE_CMD_GIVEN == 1 ]] && die "--done-tag and --done-cmd do not go together: the command replaces the tag comparison (give one)"
 [[ "$REVIEW_TIMEOUT" =~ ^[0-9]+$ ]] || die "--review-timeout needs seconds, not '$REVIEW_TIMEOUT'"
+# The review wait's poll interval, in milliseconds.
+[[ "${DISPATCH_POLL_SEC:-2}" =~ ^([0-9]+)(\.([0-9]{1,3}))?$ ]] ||
+  die "DISPATCH_POLL_SEC needs seconds with at most three decimals, not '${DISPATCH_POLL_SEC}'"
+POLL_MS="${BASH_REMATCH[3]}000"; POLL_MS=$(( 10#${BASH_REMATCH[1]} * 1000 + 10#${POLL_MS:0:3} ))
+(( POLL_MS > 0 )) || die "DISPATCH_POLL_SEC must be more than 0"
 
 [[ -n "$DIAG" ]] || die "no diag: pass -d/--diag FILE (the run-* wrapper finds the standard one)"
 [[ -f "$DIAG" ]] || die "diag not found: $DIAG"
@@ -131,6 +146,7 @@ case "$ROLE" in
   "") die "no role: pass -r/--role executor|reviewer|tester" ;;
   *) die "unknown role '$ROLE' (executor|reviewer|tester)" ;;
 esac
+[[ $DONE_CMD_GIVEN == 1 && "$ROLE" != executor ]] && die "--done-cmd is for the executor role"
 if [[ -n "$PLAN" ]]; then [[ -f "$PLAN" ]] || die "plan not found: $PLAN"; PLAN=$(readlink -f -- "$PLAN"); fi
 [[ -n "$PLAN" && $ONCE == 1 ]] && die "-p/--plan and -1/--once do not go together"
 # Only the watch proves (channel-arm READY) that no other dispatcher is still serving the node.
@@ -172,7 +188,7 @@ show_settings() {
   say "  launch=$LAUNCH backend=$(cfg "$ROLE" backend grok-build) model=$(cfg "$ROLE" model '') effort=$(cfg "$ROLE" effort '') max_turns=$(cfg "$ROLE" max_turns 80) timeout=$(cfg "$ROLE" timeout 0)"
   say "  rules=$(role_card "$ROLE" '') logs=$LOG_DIR"
   if [[ "$ROLE" == executor ]]; then
-    say "  review cycles: at most $MAX_REVIEW_CYCLES, stop early unless problems drop; not-done sessions: one retry; no resets. done_tag=${DONE_TAG:-none} retry_effort=${RETRY_EFFORT:-same} failure_log_dir=${FAILURE_LOG_DIR:-none}"
+    say "  review cycles: at most $MAX_REVIEW_CYCLES, stop early unless problems drop; not-done sessions: one retry; no resets. done_tag=${DONE_TAG:-none} done_cmd=${DONE_CMD:-none} retry_effort=${RETRY_EFFORT:-same} failure_log_dir=${FAILURE_LOG_DIR:-none}"
     for n in "${REVIEWS[@]}"; do
       local rr=reviewer
       say "  review $n: role=$rr mode=$(review_mode "$n") node=$(review_node "$n") timeout=${REVIEW_TIMEOUT}s in-process rules=$(role_card "$rr" "$n")"
@@ -300,9 +316,46 @@ run_review() {
 }
 
 # ---------------------------------------------------------- executor job
-# check_done START_HEAD -> D_KIND complete|failure|blocked, D_REASON
+# run_done_cmd WORD BASE DIR -> D_KIND complete|failure|blocked, D_REASON: --done-cmd, in place of the
+# --done-tag comparison. It is read afresh at every check, from the worktree, with no arguments (CMD is
+# split into words like the launch hook, no shell), DISPATCH_JOB_BASE = the job's base commit.
+# Exit 0 done; 1 not done (line 1 of stdout is the reason); anything else, including a command that is
+# missing (127), cannot run (126) or was killed, is an ERROR: line 1 of its stderr, said on stderr here,
+# D_KIND=blocked (not retried: a retry would run the same command).
+run_done_cmd() {
+  local word="$1" base="$2" dir="$3" out rc=0 line1 e1
+  local -a dc
+  read -r -a dc <<<"$DONE_CMD"
+  out=$({ cd -- "$WORKTREE" || exit 125; DISPATCH_JOB_BASE="$base" "${dc[@]}" </dev/null; } 2>"$dir/done-cmd.err") || rc=$?
+  printf '%s\n' "$out" >"$dir/done-cmd.out"
+  case "$rc" in
+    0) D_KIND=complete; D_REASON="" ;;
+    1) line1="${out%%$'\n'*}"
+       D_KIND=failure; D_REASON="STATUS: $word but the done check says not done: ${line1:-(--done-cmd exited 1 and gave no reason on stdout)}" ;;
+    *) e1=$(head -n 1 "$dir/done-cmd.err")
+       D_KIND=blocked; D_REASON="ERROR --done-cmd '$DONE_CMD' exited $rc: ${e1:-no message on stderr} (see $dir/done-cmd.err)"
+       err "$D_REASON" ;;
+  esac
+}
+
+# head_ahead_of BASE HEAD: 0 when HEAD is a commit on top of BASE (BASE an ancestor, not equal), 1 when not.
+# BASE 'none' (the job started in a repository with no commit) is passed by any commit. Any other git
+# failure is an error, said by git, and ends the dispatcher.
+head_ahead_of() {
+  local b="$1" h="$2" rc=0
+  [[ "$h" != "$b" ]] || return 1
+  [[ "$b" == none ]] && return 0
+  git -C "$WORKTREE" merge-base --is-ancestor "$b" "$h" || rc=$?
+  case "$rc" in 0) return 0 ;; 1) return 1 ;; *) die "git merge-base --is-ancestor $b $h failed (status $rc; git's message is above)" ;; esac
+}
+
+# check_done START_HEAD JOB_BASE DIR KIND -> D_KIND complete|failure|blocked, D_REASON
+# (DIR: the session's log dir; --done-cmd's stdout and stderr are kept there. KIND: original|redo|fix|retry,
+# what the session was.) Every session must add a commit, except the retry (the one session after a session
+# that ended not done): it finds work already finished, so it is done with no new commit when HEAD is
+# ahead of the job's base (the commit at job start, not the start of this round) and the done check passes.
 check_done() {
-  local start="$1" st word rest tag head
+  local start="$1" base="$2" dir="$3" kind="$4" st word rest tag head
   if [[ $A_RC -eq 124 ]]; then D_KIND=failure; D_REASON="agent timed out"; return; fi
   if ! st=$(last_status "$A_TEXT"); then
     D_KIND=failure; D_REASON="no STATUS line (agent rc=$A_RC); treated as not done"; return
@@ -316,8 +369,14 @@ check_done() {
   esac
   head=$(git_head)
   if [[ "$(cfg executor require_commit yes)" == yes && "$head" == "$start" ]]; then
-    D_KIND=failure; D_REASON="STATUS: $word but no new commit; treated as not done"; return
+    if [[ "$kind" != retry ]]; then
+      D_KIND=failure; D_REASON="STATUS: $word but no new commit; treated as not done"; return
+    fi
+    if ! head_ahead_of "$base" "$head"; then
+      D_KIND=failure; D_REASON="STATUS: $word but no new commit, and HEAD ${head:0:12} is not ahead of the job's base ${base:0:12}; treated as not done"; return
+    fi
   fi
+  if [[ -n "$DONE_CMD" ]]; then run_done_cmd "$word" "$base" "$dir"; return; fi
   tag="$DONE_TAG"
   if [[ -n "$tag" && "$(tag_commit "$tag")" != "$head" ]]; then
     D_KIND=failure; D_REASON="STATUS: $word but tag '$tag' is not on HEAD ${head:0:12}; treated as not done"; return
@@ -366,8 +425,16 @@ run_channel_review() {
   for k in "${!s_mf[@]}"; do MF[$k]="${s_mf[$k]}"; done
 }
 
+# now_ms: NOW_MS = the wall clock in milliseconds. From %N (nine digits), never %3N: uutils
+# coreutils prints %3N wrong in the first tenth of a second (.003578 as .357).
+now_ms() {
+  local n; n=$(date +%s%N)
+  [[ "$n" =~ ^[0-9]+[0-9]{9}$ ]] || die "date +%s%N printed '$n', not seconds and nine digits of nanoseconds; the review wait cannot keep time"
+  NOW_MS=$(( 10#$n / 1000000 ))
+}
+
 channel_review_wait() {
-  local name="$1" dir="$2" plan="$3" range="$4" round="$5" rr node verb ref tmo out sent deadline f st vf
+  local name="$1" dir="$2" plan="$3" range="$4" round="$5" rr node verb ref tmo out sent deadline left f st vf
   rr=reviewer; node=$(review_node "$name")
   verb="$REVIEW_VERB"; tmo="$REVIEW_TIMEOUT"
   mkdir -p "$dir"; V_FILE="$dir/verdict.txt"; V_STATUS=ERROR; V_REASON=""; V_STOP=0; STOP_FILE=""
@@ -384,8 +451,11 @@ channel_review_wait() {
   printf '%s\n' "$out"
   sent=$(sed -n 's/^SENT //p' <<<"$out" | tail -1)
   say "WAIT review $name round $round: $verb -> $node ref=$ref (timeout ${tmo}s)"
-  deadline=$((SECONDS + tmo))
-  while (( SECONDS < deadline )); do
+  # The deadline is in milliseconds, not $SECONDS (whole wall-clock seconds, so SECONDS + tmo
+  # could end the wait up to a second early). The inbox is looked at once more at the deadline:
+  # the last sleep is cut to the time left, so a reply that arrives within the timeout is seen.
+  now_ms; deadline=$(( NOW_MS + tmo * 1000 ))
+  while true; do
     while IFS= read -r f; do
       [[ -f "$f" ]] || continue
       parse_message "$f"
@@ -407,7 +477,9 @@ channel_review_wait() {
         return 0
       fi
     done < <(find "$INBOX" -maxdepth 1 -type f -printf '%T@ %p\n' | sort -n | cut -d' ' -f2-)
-    sleep "${DISPATCH_POLL_SEC:-2}"
+    now_ms; (( NOW_MS < deadline )) || break
+    left=$(( deadline - NOW_MS )); (( left < POLL_MS )) || left=$POLL_MS
+    sleep "$(( left / 1000 )).$(printf '%03d' $(( left % 1000 )))"
   done
   V_REASON="no reply from $node within ${tmo}s (ref $ref)"
   if [[ -n "$sent" && -f "$sent" ]]; then
@@ -448,6 +520,25 @@ blocking_reviews() {
   done
 }
 
+# ROUND_LINES: one line per round of the job so far that did not end well ('round N: reason'): a session
+# that ended not done, or one that was done but whose review failed. They go into every FAILURE reason.
+ROUND_LINES=()
+
+# fail_job HEADLINE PLAN HIST -> J_KIND=failure, J_REASON: HEADLINE, then one line per round. With
+# --failure-log-dir the same text is written there as DATE-PLAN-rounds.md, and the review history HIST
+# (when the job had a failed review) is copied beside it as DATE-PLAN-reviews.md.
+fail_job() {
+  local headline="$1" plan="$2" hist="$3" l fdir="$FAILURE_LOG_DIR" stem
+  J_KIND=failure; J_REASON="$headline"
+  for l in ${ROUND_LINES[@]+"${ROUND_LINES[@]}"}; do J_REASON+=$'\n'"$l"; done
+  if [[ -n "$fdir" ]]; then
+    stem="$fdir/$(date +%Y%m%d-%H%M%S)-$(basename -- "$plan" .md)"
+    mkdir -p "$fdir"
+    printf '%s\n' "$J_REASON" >"$stem-rounds.md"
+    if [[ -f "$hist" ]]; then cp -- "$hist" "$stem-reviews.md"; fi
+  fi
+}
+
 # run_executor_job PLAN FROM_STEP JOBDIR -> J_KIND complete|failure|blocked|stopped, J_REASON
 # run_executor_job PLAN STEP JOB [BASE REDO-OF]: with BASE (the HEAD recorded by an interrupted
 # job for the same message, REDO-OF its job dir) the first session finishes that job and every
@@ -456,8 +547,8 @@ run_executor_job() {
   local plan="$1" step="${2:-the beginning}" job="$3" base="${4:-}" redo_of="${5:-}" before round=0 cycle=0 retried=0
   local from=""
   case "${2:-}" in ""|none|"the beginning"|beginning) ;; *) from=" from step $2" ;; esac
-  local dir start add kind="original" verdict_file="" prev="" n hist fdir
-  JOB_DIR="$job"; STOP_FILE=""
+  local dir start add kind="original" verdict_file="" prev="" n hist
+  JOB_DIR="$job"; STOP_FILE=""; ROUND_LINES=()
   before=$(git_head)
   if [[ -n "$base" ]]; then before="$base"; kind=redo; fi
   printf 'plan=%s\nfrom_step=%s\nrecorded_head=%s\n' "$plan" "$step" "$before" >"$job/job.txt"
@@ -473,19 +564,20 @@ run_executor_job() {
       redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of), and a build or test it started may still be running." ;;
       fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (review $cycle of $MAX_REVIEW_CYCLES of $before..HEAD against $plan)." ;;
       retry) EFFORT_OVERRIDE="$RETRY_EFFORT"
-        say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing; its last reply is $verdict_file." ;;
+        say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing (${D_REASON//$'\n'/ }); its last reply is $verdict_file." ;;
     esac
     say "ROUND $round: $kind session (review cycle $((cycle + 1)) of $MAX_REVIEW_CYCLES${EFFORT_OVERRIDE:+, effort $EFFORT_OVERRIDE})"
     start=$(git_head)
     run_agent executor "" "$dir" "$dir/prompt.txt"
     # The agent never started: something outside the code. Not retried (a retry fails the same way).
     if [[ -n "$A_LAUNCH" ]]; then J_KIND=blocked; J_REASON="round $round: $A_LAUNCH"; return; fi
-    if [[ $DRY == 1 ]]; then D_KIND=complete; else check_done "$start"; fi
+    if [[ $DRY == 1 ]]; then D_KIND=complete; else check_done "$start" "$before" "$dir" "$kind"; fi
     case "$D_KIND" in
       blocked) J_KIND=blocked; J_REASON="round $round: $D_REASON"; return ;;
       failure)
+        ROUND_LINES+=("round $round: ${D_REASON//$'\n'/ }")
         if [[ $retried == 1 ]]; then
-          J_KIND=failure; J_REASON="executor session ended not done twice (round $round: $D_REASON; see $dir/result.txt)${prev:+; reviews so far: $hist}"
+          fail_job "executor session ended not done twice (see $dir/result.txt)${prev:+; reviews so far: $hist}" "$plan" "$hist"
           return
         fi
         retried=1; kind=retry; verdict_file="$dir/result.txt"
@@ -499,7 +591,8 @@ run_executor_job() {
       pass) J_KIND=complete; J_REASON="range $before..$(git_head)${prev:+ (passed review cycle $cycle)}"; return ;;
       stopped) J_KIND=stopped; J_REASON="$V_REASON (round $round)"; return ;;
       blocked) J_KIND=blocked; J_REASON="review $R_NAME: $V_REASON"; return ;;
-      error) J_KIND=failure; J_REASON="review $R_NAME gave no verdict twice: $V_REASON (verdict $V_FILE)${prev:+; reviews so far: $hist}"; return ;;
+      error) ROUND_LINES+=("round $round: session done; review $R_NAME gave no verdict twice: ${V_REASON//$'\n'/ }")
+        fail_job "review $R_NAME gave no verdict twice: ${V_REASON//$'\n'/ } (verdict $V_FILE)${prev:+; reviews so far: $hist}" "$plan" "$hist"; return ;;
     esac
     # FAIL: keep the full review of this cycle
     n=$(problem_count "$V_FILE")
@@ -508,6 +601,7 @@ run_executor_job() {
         "$cycle" "$R_NAME" "$n" "$before..$(git_head)" "$job/review-$cycle.md"
       cat -- "$V_FILE"; printf '\n'; } >>"$hist"
     say "REVIEW CYCLE $cycle of $MAX_REVIEW_CYCLES: FAIL, $n problems${prev:+ (cycle $((cycle - 1)): $prev)}"
+    ROUND_LINES+=("round $round: session done; review cycle $cycle by $R_NAME found $n problems (see $job/review-$cycle.md)")
     if [[ -n "$prev" ]] && (( n >= prev )); then
       J_REASON="review cycle $cycle found $n problems, not fewer than the $prev before; re-plan needed"
     elif (( cycle >= MAX_REVIEW_CYCLES )); then
@@ -516,11 +610,7 @@ run_executor_job() {
       prev="$n"; kind=fix; verdict_file="$job/review-$cycle.md"
       continue
     fi
-    fdir="$FAILURE_LOG_DIR"
-    if [[ -n "$fdir" ]]; then
-      mkdir -p "$fdir"; cp -- "$hist" "$fdir/$(date +%Y%m%d-%H%M%S)-$(basename -- "$plan" .md)-reviews.md"
-    fi
-    J_KIND=failure; J_REASON+=" (range $before..$(git_head) left as is; review history $hist)"
+    fail_job "$J_REASON (range $before..$(git_head) left as is; review history $hist)" "$plan" "$hist"
     return
   done
 }

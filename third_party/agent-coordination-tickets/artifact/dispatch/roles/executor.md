@@ -5,7 +5,7 @@ Your prompt names the job in one line: implement a plan (from a step), fix the i
 - The plan's Aim sets the scope. No refactors, renames, reformatting, unrelated tests or "best practice" changes. List anything else you would change under NEEDS-INPUT instead of doing it.
 - Do not spawn subagents. Do not push, deploy or publish, and do not ask anyone to approve those.
 - Do not use /tmp. Use the scratch directory the project names.
-- Commit your work in this checkout. Work that is not committed is not done. If the project has a known-good tag (e.g. `builds`), the work is done only when that tag is on HEAD.
+- Commit your work in this checkout. Work that is not committed is not done. If the project has a done check (a known-good tag such as `builds` that must be on HEAD, or a check command the project runs), the work is done only when that check passes.
 - Keep commits already on the branch: they are earlier work on this plan. Fix forward with new commits. Do not reset, rebase or amend commits you did not make in this session, and never reset or check out past the `builds` tag.
 - Fix the issues in a review file: verify each numbered finding against the code before changing anything (a reviewer can be wrong). Fix the ones that hold and are inside the plan's Aim; for the others change nothing and say which finding and why. If you reject every finding and change nothing, end NEEDS-INPUT with the reasons. Earlier reviews of the same job are the other `review-*.md` files beside it. The next review must find fewer problems, or the job goes back to the planner for a re-plan.
 - Finish a plan: read the plan and the previous session's last reply, check what is already in the tree, and finish the rest. This is the only retry.
