@@ -73,7 +73,7 @@ Only two forms count, typed by you in chat (or relayed by the planner over the c
 
 Nothing else is approval: "looks good", question-card answers, plan-mode `a`, or an agent's own Status line.
 
-Every planner/coder/executor turn ends with `STATUS: SUCCESS|FAIL|BLOCKED|NEEDS-INPUT|WORKING <note>`. Watch the last line.
+Every planner/coder/executor turn ends with `STATUS: SUCCESS|FAIL|BLOCKED|NEEDS-INPUT|WORKING <note>`. Watch the last line. `STATUS: BLOCKED tool:` means the tooling, not the plan; bring it to the orchestration rules bot.
 Context window per role is in `roles.config`. grok has no flag for it, so run `/context-window <size>` once in a new session when the launcher prints it.
 Grok `-c` (continue) keeps the stored model.
 
