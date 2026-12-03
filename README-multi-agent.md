@@ -119,8 +119,8 @@ when a role is planner or orchestrator. `--dry-run` shows the change first.
 
 ## Headless dispatcher (run-script-grok-*, run-script-antigravity-*)
 `./run-script-antigravity-coder|-reviewer|-tester` are the same with Antigravity (agy); untested, see `docs/dispatch-wrappers.md`.
-`./run-script-grok-coder|-reviewer|-tester` run the pinned channel dispatcher
-(`third_party/agent-coordination-tickets/artifact/dispatch/dispatch`) for the executor,
+`./run-script-grok-coder|-reviewer|-tester` run canon's channel dispatcher
+(`orch/dispatch/dispatch`, built on the pinned channel's modes) for the executor,
 reviewer or tester role with no human at the keyboard. Each wrapper switches once to
 project.config `coder_user` (sudo -u, as run-grok-coder), so the dispatcher and every job run as
 that user; each job is a fresh grok started by `orch/dispatch-launch-hook` under agent-landlock

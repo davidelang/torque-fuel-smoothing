@@ -91,7 +91,7 @@ Callers, routes, `NavHost` arguments, and tests of a changed name are part of th
 - The same change stated in Aim, Phases, and Acceptance
 - `./build_app @file` syntax in plan text, or a bare `./build_app <flags>` (no message, no paths) as a step
 - Edits to `third_party/<lib>/` (artifact, src or a vendored tree) by hand. A pinned library is fixed upstream; a pin-bump plan brings it in. Put the upstream change in a request to the library's owner, not in a phase
-- Edits to infrastructure (`.grok/`, `orch/`, wrappers, the pinned dispatcher, or other paths in `AGENTS.md` "Tool and permission problems"). That is not a plan; report it to David.
+- Edits to infrastructure (`.grok/`, `orch/`, wrappers, the dispatcher `orch/dispatch/`, or other paths in `AGENTS.md` "Tool and permission problems"). That is not a plan; report it to David.
 - Success lines that require discovering paths (“every native-null fallback”)
 - A log line paired with "no commit" or "clean tree"
 - Replacing, deleting, or resetting `ENGINEERING_LOG.md`

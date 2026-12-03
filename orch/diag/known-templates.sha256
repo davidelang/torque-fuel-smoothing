@@ -1,0 +1,8 @@
+# sha256 of each pristine diag template, normalized as orch/refresh-diag does (the planner
+# node's prefix -> @CONNECT@, webhook values -> @). A live diag matching one has no local edits.
+# After changing config.diag.template, add the line ./orch/refresh-diag --template-hash prints.
+a80df35a5a63c4666fa072f703381e81b9ef94027de1e46880b6f7b8c79c5967  agent-coordination-tickets example/bot-build.diag at 211d414 (2026-11-30)
+60f0f2300ced5b9849bee13c8839545eda17f414b7166f99167dd88fdefa253b  agent-coordination-tickets example/bot-build.diag at 23f4610 (2026-11-30)
+07893f131e530a01826930e33b6409d49b8d6e6dd4e33ce187810ff1cdc06dce  agent-coordination-tickets example/bot-build.diag at e6a2b98 (2026-12-02)
+b53d01cede590a2399a2a7a08818de63e0eddb51ad21ea97a1ffea4a20bf2d87  agent-coordination-tickets example/bot-build.diag at efa9733 (2026-12-02)
+5b0c0dc53aad94cadb8176e6bd87b309dac2433b77fd7970de96639e570aa37d  canon orch/diag/config.diag.template

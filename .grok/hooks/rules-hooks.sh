@@ -41,7 +41,7 @@ sandbox_dir() {  # sets sb
   sb="$d"
 }
 # build_cmd CMD: exit 1 when a command word of CMD is build_app/commit-build (cmd-words.py;
-# arguments such as channel-send message text are never matched). Unparsable = hook ERROR.
+# arguments such as channel-send --field values are never matched). Unparsable = hook ERROR.
 # master-blocks.sh (class master) holds the git add/commit block. Absent on the orchestration branch only.
 build_cmd() {
   command -v python3 >/dev/null 2>&1 || hook_error "python3 not installed (build guard)"

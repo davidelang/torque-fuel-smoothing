@@ -45,7 +45,11 @@ shared run-grok-coder
 shared run-grok-master
 shared run-grok-orchestrator
 shared run-grok-planner
-# Headless dispatcher wrappers (pinned artifact/dispatch/dispatch + orch/dispatch-launch-hook)
+# Headless dispatcher (orch/dispatch/: canon policy on the pinned channel's modes), its wrappers
+# and launch hook; orch/refresh-diag regenerates a project's config.diag from orch/diag/
+shared orch/dispatch/**
+shared orch/refresh-diag
+shared orch/diag/**
 shared run-script-grok-coder
 shared run-script-grok-reviewer
 shared run-script-grok-tester
@@ -111,7 +115,6 @@ shared third_party/libpin-landlock
 shared third_party/agent-coordination-tickets/libpin.toml
 shared third_party/agent-coordination-tickets/SOURCE.md
 shared third_party/agent-coordination-tickets/artifact/*
-shared third_party/agent-coordination-tickets/artifact/dispatch/**
 
 shared run-antigravity
 shared run-antigravity-coder
@@ -187,9 +190,10 @@ purge probes/general/cursor-hook-fields.md
 purge probes/general/cursor-models.md
 purge probes/general/cursor-rule-loading.md
 purge probes/general/cursor-sandbox.md
-# The tickets pin dropped its cursor backend at 074b4a4 (upstream d1c372b). Publish does not
-# delete a file that left a shared glob (artifact/dispatch/**), so purge it explicitly.
-purge third_party/agent-coordination-tickets/artifact/dispatch/backends/cursor.sh
+# The tickets pin dropped its dispatcher at dc9459e (it was policy; canon's orch/dispatch/ is the
+# dispatcher now). Publish does not delete files that left a shared glob, so purge them explicitly
+# (this also covers the cursor backend the pin dropped at 074b4a4).
+purge third_party/agent-coordination-tickets/artifact/dispatch/**
 # The two Cursor protected probes, retired by David 2026-12-01 (Cursor removed; the installer
 # no longer runs and the channel watch is handled); probes/protected/COUNT lowered to 1.
 purge probes/protected/20261013-cursor-background-watch-dies.md

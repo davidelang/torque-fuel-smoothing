@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # dispatch-launch-hook: the launch hook run-script-{grok,antigravity}-{coder,reviewer,tester} give the
-# pinned dispatcher (-l). The dispatcher calls
+# dispatcher orch/dispatch/dispatch (-l). The dispatcher calls
 #   dispatch-launch-hook --role ROLE --access read-write|read-only --job-dir DIR --worktree DIR -- AGENT-ARGV...
 # and this runs AGENT-ARGV for that role, as the user it is called as (the wrapper already
 # switched to project.config coder_user once at start; no sudo here):
@@ -23,7 +23,7 @@
 set -euo pipefail
 DC_PROG=dispatch-launch-hook
 # Every refusal here is before the agent starts: exit 127 with the reason on stderr, so the
-# dispatcher sends BLOCKED with it instead of retrying (docs/dispatch.md, launch hook).
+# dispatcher sends BLOCKED with it instead of retrying (orch/dispatch/dispatch --help, the hook).
 DC_DIE_RC=127
 ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
 # shellcheck source=/dev/null

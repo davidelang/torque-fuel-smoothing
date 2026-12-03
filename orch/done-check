@@ -4,10 +4,10 @@
 #
 #   ./orch/done-check        one line on stdout, 'DONE <why>' (exit 0) or 'NOT DONE <why>' (exit 1)
 #
-# The executor runs it before it reports STATUS: SUCCESS, and run-script-*-coder hands it to
-# the pinned dispatcher as the per-job done check (--done-cmd, run after every executor session;
-# for a pin from before --done-cmd the wrapper passes this branch's tag name as --done-tag,
-# fixed when the watcher starts).
+# The executor runs it before it reports STATUS: SUCCESS, and the dispatcher (orch/dispatch/dispatch,
+# started by run-script-*-coder) runs it from the worktree after every executor session that
+# replied SUCCESS and committed: exit 0 done, 1 not done (line 1 is the reason), 2 an error
+# (the job ends BLOCKED).
 #
 # Done means, all read at the moment it runs (the branch included, so a worktree that moved to
 # another branch is judged on the new one):

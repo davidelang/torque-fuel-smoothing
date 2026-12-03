@@ -2,7 +2,7 @@
 """cmd-words.py MODE COMMAND: what a shell command line runs, from its command words only.
 
 Hooks decide on structured values, never on substrings of arbitrary text: a message that
-mentions ./build_app inside a channel-send -m '...' argument is an argument, not a command.
+mentions ./build_app inside a channel-send --field KEY='...' argument is an argument, not a command.
 A command word is the first word of each simple command (split at ; & | && || ( ) and newline),
 after VAR=value words and the wrappers env/nohup/time/exec/command/nice/sudo/timeout/stdbuf/xargs
 (with their -options and timeout's duration), and also inside sh/bash/dash -c '...'.

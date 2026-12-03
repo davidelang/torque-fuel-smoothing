@@ -1,0 +1,404 @@
+# -> one message in flight: the next send waits until DEST removes the last one.
+# -< many queue: each send goes at once and files pile up at the crow's foot.
+# The mark is at the receiving end: an arrowhead (> on the right, < on the left) is ->,
+# a crow's foot (< on the right, > on the left) is -<.
+# One line can carry both directions: <->, >-<, >->.
+# blockdiag 3.0 draws all of these except >-> and <-< (see docs/diagram-marks.md).
+#
+# Workflow (one Grok Bot per app, plus three Build agents):
+# - The bot does high-level design and code review (intent vs code). It may
+#   also run tests the plan names. It contacts the master Grok Bot for
+#   workflow details when it needs them.
+# - The bot and the Build planner exchange a few design rounds. Once they
+#   agree, the planner writes the implementation plan.
+# - Each plan gets a fresh coder and a fresh reviewer (the dispatcher starts
+#   a fresh headless agent for every job, fix round and review; it never
+#   resumes a session). Reviewer cycles are capped at 3, and a job stops
+#   early if a review finds no fewer problems than the one before.
+# - Everything goes through this channel. Messages carry file paths and a
+#   one-line SUMMARY, not inline lists or findings.
+# - The planner and the bot are interactive: each asks David in its own
+#   chat. The coder and the reviewer send questions and design choices to
+#   the planner (QUESTION). The planner answers with ANSWER after asking
+#   David. Asking never blocks. Do not commit or pass on results until
+#   that answer arrives.
+# - Design and bot-review rounds are capped at 3 per topic. After the cap,
+#   the planner and the bot raise the disagreement with David in their
+#   own chats (no channel message). Rebuttals are at most 2 rounds per
+#   finding, then the planner raises the question with David in its chat.
+# - The bot sets up its own webhook trigger and supplies the URL plus a key
+#   file. Use only webhook_key_file= (mode 600, gitignored, next to this
+#   file). Never an inline webhook_key=. Replace the example.invalid URL
+#   and create bot.webhook-key beside the copied config.diag.
+# - Arrows to and from the bot queue both ways (>-<), so no sender ever
+#   waits. Each webhook call starts a bot routine run that lists the bot's
+#   inbox and handles every pending message, oldest first, in that one run.
+#   If the inbox is already empty because an earlier run took everything,
+#   the run ends right away and says nothing.
+
+blockdiag {
+  # planner and coder: both directions queue, so a pending ANSWER, STOP or
+  # RESUME never holds up an IMPLEMENT. The planner still waits for
+  # COMPLETE or FAILURE before sending the next task; that is its own
+  # behavior, not something the tool enforces.
+  planner >-< coder;
+  # coder to reviewer: one review in flight, so reviews do not pile up.
+  # reviewer to coder: verdicts queue. Reviews do not wake the planner.
+  coder >-> reviewer;
+  # reviewer and planner: questions and answers queue both ways, so asking
+  # never waits on another question already in flight.
+  planner >-< reviewer;
+  # planner and bot: queues both ways, so neither side ever waits.
+  # Each message to the bot POSTs a webhook. That call starts a bot
+  # routine run that lists the bot's inbox and handles every pending
+  # message, oldest first, in that one run. If the inbox is already
+  # empty because an earlier run took everything, the run ends right
+  # away and says nothing.
+  planner >-< bot;
+  # coder and bot: tests, also a queue both ways, so the coder never waits.
+  # Results queue back; they do not wake the planner.
+  coder >-< bot;
+}
+
+/*
+# Canon's template (orch/diag/config.diag.template, from the tickets example
+# bot-build.diag at dc9459e). The node paths below start with a placeholder
+# that stands for <sandbox>/connect/<workspace>.
+# A project's config.diag is made from it by orch/refresh-diag, which keeps
+# that diag's own prefix and copies its webhook=/webhook_key_file= settings
+# onto the bot node (the example.invalid URL below is only a placeholder).
+# The bot's trigger URL and key file are wired by David, never by an agent.
+
+node planner @CONNECT@/nodes/planner/inbox
+node coder @CONNECT@/nodes/coder/inbox
+node reviewer @CONNECT@/nodes/reviewer/inbox
+node bot @CONNECT@/nodes/bot/inbox webhook=https://example.invalid/wakeup webhook_key_file=bot.webhook-key
+
+verb planner coder IMPLEMENT RESUME PROVIDE-EVIDENCE STOP ANSWER
+verb coder planner COMPLETE FAILURE BLOCKED STOPPED DAVID-DIRECT QUESTION
+verb coder reviewer REVIEW
+verb reviewer coder REVIEW-PASS REVIEW-FAIL REVIEW-ERROR
+verb reviewer planner QUESTION
+verb planner reviewer ANSWER
+
+# Design back-and-forth (cap 3 rounds per topic, then both sides raise the
+# disagreement with David in their own chats).
+verb bot planner DESIGN SIDE-QUESTION SIDE-DECISION FINDINGS APPROVED REPORT
+verb planner bot DESIGN-REPLY CODE-REVIEW REBUTTAL SIDE-QUESTION SIDE-DECISION VALIDATE
+
+# Tests the bot may run for the coder (results in FILE, not inline).
+verb coder bot TEST
+verb bot coder TEST-PASS TEST-FAIL TEST-ERROR
+
+message IMPLEMENT {
+This message is one approved plan to be implemented. It is sent after the user has approved a specific plan, or a project that this plan is part of.
+body: {
+ACTION: IMPLEMENT
+PLAN: <path/to/plan>
+FROM-STEP: <step, or the beginning>
+}
+}
+
+message RESUME {
+This message continues a plan that was already approved, from the named step.
+body: {
+ACTION: RESUME
+PLAN: <path/to/plan>
+FROM-STEP: <step>
+}
+}
+
+message PROVIDE-EVIDENCE {
+This message asks for the named check to be run again. The tree stays as it is.
+body: {
+ACTION: PROVIDE-EVIDENCE
+PLAN: <path/to/plan>
+CHECK: <what to run>
+}
+}
+
+message STOP {
+This message says to stop. The tree stays as it is.
+body: {
+ACTION: STOP
+PLAN: <path/to/plan>
+}
+}
+
+message COMPLETE {
+This message says the plan is done and the checks passed. COMMIT-RANGE and the review paths let the planner, and then the bot, start a code review without asking again.
+body: {
+STATUS: COMPLETE
+PLAN: <path/to/plan>
+RESPONDING-TO: <path/to/message>
+COMMIT-RANGE: <range>
+REVIEW-HISTORY: <path/to/review-history>
+VERDICT-FILE: <path/to/verdict>
+}
+}
+
+message FAILURE {
+This message says a step failed. When a review cap was hit, REASON names the review-history file.
+body: {
+STATUS: FAILURE
+PLAN: <path/to/plan>
+RESPONDING-TO: <path/to/message>
+REASON: <what failed>
+COMMIT-RANGE: <range, or none>
+REVIEW-HISTORY: <path/to/review-history, or none>
+}
+}
+
+message BLOCKED {
+This message says the coder stopped because something outside the code prevents progress (a refused command, missing access, a done check that errs, an agent that did not start). REASON says what, including any tool refusal line.
+body: {
+STATUS: BLOCKED
+PLAN: <path/to/plan>
+RESPONDING-TO: <path/to/message>
+REASON: <text reason for the block>
+}
+}
+
+message STOPPED {
+This message says the work stopped before the plan was finished.
+body: {
+STATUS: STOPPED
+PLAN: <path/to/plan>
+RESPONDING-TO: <path/to/message>
+REASON: <where things stand>
+}
+}
+
+message DAVID-DIRECT {
+This message says the human gave the coder the work in that window, rather than the planner sending it.
+body: {
+STATUS: <COMPLETE, FAILURE, BLOCKED, or STOPPED>
+PLAN: <path/to/plan, or none>
+REASON: <what the human asked, and how it ended>
+}
+}
+
+message REVIEW {
+This message asks the reviewer to check a commit range against the plan (plan vs code). The dispatcher starts a fresh reviewer for each request.
+body: {
+ACTION: REVIEW
+PLAN: <path/to/plan>
+RANGE: <commit range>
+ROUND: <review round>
+REF: <request id>
+}
+}
+
+message REVIEW-PASS {
+This message says the review passed.
+body: {
+STATUS: PASS
+REF: <request id>
+ROUND: <review round>
+RANGE: <commit range>
+PROBLEMS: <count>
+REASON: <short reason>
+VERDICT-FILE: <path/to/verdict>
+}
+}
+
+message REVIEW-FAIL {
+This message says the review failed. The numbered findings are in VERDICT-FILE, not inline.
+body: {
+STATUS: FAIL
+REF: <request id>
+ROUND: <review round>
+RANGE: <commit range>
+PROBLEMS: <count>
+REASON: <short reason>
+VERDICT-FILE: <path/to/verdict>
+}
+}
+
+message REVIEW-ERROR {
+This message says the review could not be completed.
+body: {
+STATUS: <ERROR or BLOCKED>
+REF: <request id>
+ROUND: <review round>
+RANGE: <commit range>
+PROBLEMS: <count>
+REASON: <short reason>
+VERDICT-FILE: <path/to/verdict>
+}
+}
+
+message DESIGN {
+The bot's high-level design for this topic. The design itself is in FILE, not inline.
+body: {
+ACTION: DESIGN
+FILE: <path/to/design>
+SUMMARY: <one line>
+ROUND: <n>
+}
+}
+
+message DESIGN-REPLY {
+The planner's reply to a design round. AGREED is yes or no. Comments live in FILE.
+body: {
+ACTION: DESIGN-REPLY
+FILE: <path/to/reply>
+SUMMARY: <one line>
+ROUND: <n>
+AGREED: <yes or no>
+}
+}
+
+message CODE-REVIEW {
+Ask the bot to review intent vs code after the coder's COMPLETE. The Build reviewer has already checked plan vs code.
+body: {
+ACTION: CODE-REVIEW
+PLAN: <path/to/plan>
+COMMIT-RANGE: <range>
+REVIEW-HISTORY: <path/to/review-history>
+FILE: <path/to/request>
+SUMMARY: <one line>
+}
+}
+
+message FINDINGS {
+The bot's review findings. The list is in FILE, not inline.
+body: {
+ACTION: FINDINGS
+FILE: <path/to/findings>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+COMMIT-RANGE: <range>
+}
+}
+
+message APPROVED {
+The bot accepts the work. Any notes are in FILE, or FILE is none.
+body: {
+ACTION: APPROVED
+FILE: <path or none>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+COMMIT-RANGE: <range>
+}
+}
+
+message REBUTTAL {
+The planner's rebuttal of findings, at most 2 rounds per finding, then the planner raises the disagreement with David in its own chat. Reasons are in FILE, not inline.
+body: {
+ACTION: REBUTTAL
+FILE: <path/to/rebuttal>
+SUMMARY: <one line>
+ROUND: <1 or 2>
+}
+}
+
+message SIDE-QUESTION {
+A side question that should not stall the main doc. The main doc marks that item pending side discussion.
+body: {
+ACTION: SIDE-QUESTION
+FILE: <path/to/question>
+SUMMARY: <one line>
+BLOCKS: <item id in the main doc>
+}
+}
+
+message SIDE-DECISION {
+The decision on a side question, to be merged back into the main doc.
+body: {
+ACTION: SIDE-DECISION
+FILE: <path/to/decision>
+SUMMARY: <one line>
+BLOCKS: <item id in the main doc>
+}
+}
+
+message VALIDATE {
+A read-only check of the code against intent. The report is written to FILE. The planner stays the fallback that archives plans. Whether the consuming repo's validate-plans skill lists the bot is a separate decision.
+body: {
+ACTION: VALIDATE
+PLAN: <path/to/plan>
+FILE: <path for the report>
+SUMMARY: <one line>
+}
+}
+
+message REPORT {
+The validation report. Findings are in FILE, not inline.
+body: {
+ACTION: REPORT
+FILE: <path/to/report>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+}
+}
+
+message TEST {
+Ask the bot to run the checks the plan names, changing nothing. The report is written to FILE.
+body: {
+ACTION: TEST
+PLAN: <path/to/plan>
+RANGE: <commit range>
+FILE: <path for the report>
+SUMMARY: <one line>
+REF: <request id>
+}
+}
+
+message TEST-PASS {
+The named checks passed. Details are in FILE.
+body: {
+STATUS: PASS
+REF: <request id>
+RANGE: <commit range>
+FILE: <path/to/report>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+}
+}
+
+message TEST-FAIL {
+The named checks failed. The failing names and error lines are in FILE, not inline.
+body: {
+STATUS: FAIL
+REF: <request id>
+RANGE: <commit range>
+FILE: <path/to/report>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+REASON: <short reason>
+}
+}
+
+message TEST-ERROR {
+The tests could not be completed. The reason is in FILE or REASON.
+body: {
+STATUS: <ERROR or BLOCKED>
+REF: <request id>
+RANGE: <commit range>
+FILE: <path/to/report, or none>
+SUMMARY: <one line>
+PLAN: <path/to/plan>
+REASON: <short reason>
+}
+}
+
+message QUESTION {
+A question or a design choice for the planner. The details are in FILE, not inline. The planner asks David in its own chat, then answers with ANSWER. Do not commit or pass on results until that answer arrives.
+body: {
+ACTION: QUESTION
+FILE: <path/to/question>
+SUMMARY: <one line>
+}
+}
+
+message ANSWER {
+The planner's answer to a QUESTION, after asking David in its own chat. The decision or comments are in FILE, not inline.
+body: {
+ACTION: ANSWER
+FILE: <path/to/answer>
+SUMMARY: <one line>
+}
+}
+# PING and PONG are built in on every arrow; no verb line or message block is needed.
+*/
