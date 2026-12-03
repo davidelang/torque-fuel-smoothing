@@ -24,13 +24,22 @@ A path is a BUILD INPUT when any of these hold (checked first; no no-build entry
   - a Gradle or build_app input at the top level: settings.gradle(.kts), build.gradle(.kts),
     gradle.properties, gradlew, gradlew.bat, local.properties, project-facts.md (build_app's
     declarations), project.config, build_app, android-build-info, build-skip,
-    orch/ve-resolve-orch, orch/perm-*, or anything under gradle/, buildSrc/, third_party/;
+    orch/ve-resolve-orch, orch/perm-*, or anything under gradle/, buildSrc/, third_party/
+    (third_party/ with the exception below);
   - its name is *.gradle, *.gradle.kts, CMakeLists.txt or *.cmake, at any depth;
   - it lies under a Gradle module directory other than the root (a directory holding
     build.gradle or build.gradle.kts), e.g. app/src/**, app/versionCode.txt;
-  - its top-level name (e.g. 'fastlane' for fastlane/x.txt, or 'README.md') appears as a path in
-    the code (comments aside) of any tracked Gradle script, gradle.properties, CMakeLists.txt or
-    *.cmake file, so a build that reads it is never skipped.
+  - a tracked Gradle script, gradle.properties, CMakeLists.txt or *.cmake file (comments aside)
+    refers to it as a path: a quoted string that is that path ('docs/user-manual/manual.md'), a
+    directory holding it ('fastlane', 'config/'), a glob matching it, or the start of a string
+    that goes on with a variable ('docs/$name.md' covers docs/*). Relative strings are taken both
+    as written (from the project root) and from the script's own directory ('../docs/x' in
+    app/build.gradle.kts is docs/x). A word that merely occurs in a script is not a reference:
+    a script that reads docs/user-manual/manual.md makes that file an input, not all of docs/.
+  - under third_party/ (checked before the rule above lists it): everything, except the files the
+    orchestration rules manage there (the tickets pin, the libpin kit: rules.manifest entries of
+    class law, shared, opt, replace, master, local), which are tooling the build does not use
+    unless a script refers to them.
 Otherwise it is NO-BUILD only when it matches the no-build list, else it is a BUILD INPUT:
   - built in: work-history/**, docs/**, fastlane/**, fdroid/**, sandbox/**, plans/**,
     dev-ai-interaction/**, .grok/**, .agents/**, .gemini/**, .claude/**, roles/**, probes/**,
@@ -44,6 +53,7 @@ Globs: '*' and '?' stay inside one directory, '**' spans directories.
 Exits 1 on any error (and for last-input with no such commit); 2 on bad usage.
 """
 import os
+import posixpath
 import re
 import subprocess
 import sys
@@ -99,6 +109,51 @@ def strip_comments(path, text):
     return re.sub(r"(^|\s)#.*", r"\1", text, flags=re.M)
 
 
+INTERP_RE = re.compile(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|@[A-Za-z_][A-Za-z0-9_]*@")
+QUOTED_RE = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'')
+CMAKE_DIR_COMMANDS_RE = re.compile(r"\b(?:add_subdirectory|include_directories|link_directories)\s*\(\s*(?:SYSTEM\s+|BEFORE\s+)?([^\s()\"']+)")
+
+
+def script_literals(path, text):
+    """The strings of one build script (comments already removed) that may name a path. Gradle:
+    every quoted string. CMake, gradle.properties: the quoted strings, every token that has a '/'
+    or a '.', and the directory a CMake add_subdirectory/include_directories names."""
+    out = [a or b for a, b in QUOTED_RE.findall(text)]
+    if not path.endswith((".gradle", ".gradle.kts")):
+        out += [t for t in re.split(r"[\s()=,;\"']+", text) if "/" in t or "." in t]
+        out += CMAKE_DIR_COMMANDS_RE.findall(text)
+    return out
+
+
+def literal_refs(script, lit):
+    """(kind, value) path references a script string stands for: 'path' (that file, or a directory
+    holding the file), 'prefix' (a string start: the string went on with a variable), 'glob'.
+    A string that cannot be a path (blank, a URL, text with spaces, absolute) gives none. A leading
+    variable followed by '/' ($rootDir/docs/x) is the project root and is dropped."""
+    lit = lit.strip()
+    m = INTERP_RE.match(lit)
+    if m and lit[m.end():m.end() + 1] == "/":
+        lit = lit[m.end():].lstrip("/")
+    if not lit or re.search(r"\s", lit) or "://" in lit or lit.startswith("/"):
+        return []
+    m = INTERP_RE.search(lit)
+    kind, value = "path", lit
+    if m:
+        kind, value = "prefix", lit[:m.start()]
+    elif "*" in lit or "?" in lit:
+        kind = "glob"
+    cands = []
+    for base in ("", os.path.dirname(script)):
+        v = posixpath.normpath(posixpath.join(base, value)) if value not in ("", ".") else ""
+        if v in ("", ".", "..") or v.startswith("../"):
+            continue
+        # normpath drops a trailing slash; a prefix that ended in one is still the start of a directory
+        if kind == "prefix" and value.endswith("/"):
+            v += "/"
+        cands.append((kind, v))
+    return sorted(set(cands))
+
+
 def config_globs(rev, files):
     """project.config build_skip_paths= (first such line, like build_app's cfg), from rev's tree
     only: the classification must be the same in every clone."""
@@ -123,8 +178,19 @@ class Rules:
         files = [p for p in git("ls-tree", "-r", "-z", "--name-only", rev).split("\0") if p]
         self.module_dirs = {os.path.dirname(p) for p in files
                             if os.path.basename(p) in ("build.gradle", "build.gradle.kts") and "/" in p}
-        texts = [strip_comments(p, git("show", "%s:%s" % (rev, p))) for p in files if BUILD_SCRIPT_RE.search(p)]
-        self.scripts = "\n".join(texts)
+        self.paths = {}      # path -> (script, string) of the first script string naming it
+        self.prefixes = []   # (prefix, script, string)
+        self.globs = []      # (compiled glob, dir to which it also points, script, string)
+        for sp in (p for p in files if BUILD_SCRIPT_RE.search(p)):
+            for lit in script_literals(sp, strip_comments(sp, git("show", "%s:%s" % (rev, sp)))):
+                for kind, v in literal_refs(sp, lit):
+                    if kind == "path":
+                        self.paths.setdefault(v, (sp, lit))
+                    elif kind == "prefix":
+                        self.prefixes.append((v, sp, lit))
+                    else:
+                        head = v.split("*")[0].split("?")[0]
+                        self.globs.append((glob_re(v), head.rsplit("/", 1)[0] + "/" if "/" in head else "", sp, lit))
         globs = list(BUILT_IN)
         for name in ("rules.manifest", "rules.manifest.local"):
             if name not in files:
@@ -138,11 +204,28 @@ class Rules:
                     die("%s:%s:%d: expected '<class> <path>', got: %s" % (rev, name, n, s))
                 if parts[0] in MANIFEST_CLASSES:
                     globs.append(parts[1])
+        self.managed = [glob_re(g) for g in globs[len(BUILT_IN):]]
         self.allow = [glob_re(g) for g in globs + config_globs(rev, files)]
+
+    def script_ref(self, p):
+        """(script, string) of a build script string that refers to path p, else None."""
+        d = p
+        while d:
+            if d in self.paths:
+                return self.paths[d]
+            d = os.path.dirname(d)
+        for v, sp, lit in self.prefixes:
+            if p.startswith(v):
+                return sp, lit
+        for g, directory, sp, lit in self.globs:
+            if g.match(p) or (directory and p.startswith(directory)):
+                return sp, lit
+        return None
 
     def why_input(self, p):
         """None for a NO-BUILD path, else why it is a build input."""
-        if p in TOP_INPUT_FILES or p.startswith(TOP_INPUT_DIRS):
+        tooling = p.startswith("third_party/") and any(r.match(p) for r in self.managed)
+        if p in TOP_INPUT_FILES or (p.startswith(TOP_INPUT_DIRS) and not tooling):
             return "a Gradle/build_app input"
         if BUILD_SCRIPT_RE.search(p):
             return "a build script"
@@ -151,9 +234,9 @@ class Rules:
             if d in self.module_dirs:
                 return "under Gradle module %s/" % d
             d = os.path.dirname(d)
-        top = p.split("/", 1)[0]
-        if re.search(r"(^|[^A-Za-z0-9_.-])%s($|[/\"'])" % re.escape(top), self.scripts, re.M):
-            return "'%s' is named in a Gradle/CMake script" % top
+        ref = self.script_ref(p)
+        if ref:
+            return "%s is read by a Gradle/CMake script (%s: '%s')" % (p, ref[0], ref[1])
         if not any(r.match(p) for r in self.allow):
             return "not on the no-build list"
         return None
