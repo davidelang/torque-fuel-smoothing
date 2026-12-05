@@ -45,7 +45,8 @@ sitting in the editor cannot expire the ~1h OAuth access token or an open Play e
 When the generated git-log file is larger than 500 bytes, play-publish asks grok and agy
 (the Antigravity CLI; there is no agv binary) separately for a plain-text summary of 500
 characters or less, and prepends both, clearly labeled, ahead of the original history
-before opening the editor. If a run fails, that section says "no automated summary available"
+before opening the editor. The commit list is passed to grok on stdin with tools
+disabled, so it answers from the text instead of searching the tree. If a run fails, that section says "no automated summary available"
 and a short reason; a summary longer than 500 characters is kept in full with the length in
 its label (never truncated). After the editor, label and separator lines (and a failed
 section's stock body) are stripped so they cannot be uploaded if left in; Play's en-US 500
@@ -519,6 +520,9 @@ def local_notes_base(notes_file, notes_base_arg):
 
 SUMMARY_TRIGGER_BYTES = 500  # generate grok/agy summaries when the git-log file is larger than this
 SUMMARY_TIMEOUT_SEC = 180
+# Tools are disabled, so the summary should be turn 1. 3 is enough that a single
+# leftover tool call cannot spend the only turn (the wifi-mapper failure).
+SUMMARY_MAX_TURNS = 3
 NOTES_HISTORY_SEPARATOR = "=== original commit history (edit or delete as needed) ==="
 NOTES_MARKER_RX = re.compile(
     r"^=== (?:grok|agy) summary \(delete if not keeping(?:; \d+ characters)?\) ===$")
@@ -601,10 +605,22 @@ def _short_reason(name, detail):
     return "%s: %s" % (name, line)
 
 
-def _run_summary_cmd(name, argv, cwd, timeout=SUMMARY_TIMEOUT_SEC):
+def _summary_cmd_env(scratch):
+    """Keep git (and Grok's repo discovery) from walking up into the project.
+
+    Scratch lives under sandbox/, which in some projects is itself a git repo.
+    Without a ceiling, Grok treats that repo as the workspace and will search it.
+    """
+    env = os.environ.copy()
+    env["GIT_CEILING_DIRECTORIES"] = os.path.abspath(os.path.dirname(scratch))
+    return env
+
+
+def _run_summary_cmd(name, argv, cwd, timeout=SUMMARY_TIMEOUT_SEC, stdin=None):
     """Return (text, reason). reason is None on success. stderr is kept for the reason only."""
     try:
-        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+        p = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True,
+                           timeout=timeout, env=_summary_cmd_env(cwd))
     except FileNotFoundError:
         return "", "%s not found" % name
     except subprocess.TimeoutExpired:
@@ -658,8 +674,12 @@ def _agy_summary(prompt, scratch):
     if not bin_path:
         return "", "agy not found on PATH or in project.config antigravity_bin"
     log_path = os.path.join(scratch, "agy.log")
-    argv = [bin_path, "--print", prompt, "--mode", "plan", "--sandbox",
-            "--output-format", "text", "--disable-slash-commands", "--log-file", log_path]
+    # Prompt is passed as an argument (inline), not as a workspace file. cwd is the
+    # isolated scratch with GIT_CEILING_DIRECTORIES so a tool cannot see the project.
+    # agy has no documented flag to remove all tools; --mode plan and --sandbox stay.
+    argv = [bin_path, "--mode", "plan", "--sandbox", "--output-format", "text",
+            "--disable-slash-commands", "--effort", "low", "--log-file", log_path,
+            "--print", prompt]
     return _run_summary_cmd("agy", argv, scratch)
 
 
@@ -667,13 +687,20 @@ def _grok_summary(prompt, scratch):
     bin_path = _find_bin(["grok"], ["grok_bin", "grok_bin_default"])
     if not bin_path:
         return "", "grok not found on PATH or in project.config grok_bin / grok_bin_default"
-    prompt_path = os.path.join(scratch, "grok-prompt.txt")
-    with open(prompt_path, "w") as f:
-        f.write(prompt)
-    argv = [bin_path, "--prompt-file", prompt_path, "--output-format", "plain",
+    # Prompt is passed inline as the -p argument, not as a workspace file and not
+    # on stdin: a bare -p reads stdin, but --sandbox read-only did not forward it
+    # (grok reported "-p -: prompt is empty"). -p and the prompt must be last so
+    # a following flag is not taken as the prompt. An empty --tools list is
+    # ignored ("names no tool, so other tools stay available"). Allow one
+    # harmless tool and then remove it, plus Agent so no subagents are spawned.
+    # The answer should be turn 1; max-turns is 3 so a single leftover tool call
+    # cannot spend the only turn.
+    argv = [bin_path, "--output-format", "plain",
             "--no-memory", "--no-subagents", "--disable-web-search",
+            "--tools", "todo_write", "--disallowed-tools", "todo_write,Agent",
             "--permission-mode", "plan", "--sandbox", "read-only",
-            "--max-turns", "1", "--verbatim", "--cwd", scratch]
+            "--max-turns", str(SUMMARY_MAX_TURNS), "--effort", "low",
+            "--verbatim", "--cwd", scratch, "-p", prompt]
     return _run_summary_cmd("grok", argv, scratch)
 
 
