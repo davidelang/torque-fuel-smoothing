@@ -62,7 +62,7 @@ inject_facts() {  # $1 = hook event name
   if [[ -f "$pf" ]]; then
     sandbox_dir
     st="$sb/.grok-facts-$(id -u)"
-    mkdir -p "$st" && chmod 700 "$st" || hook_error "cannot create hook state dir $st"
+    mkdir -p "$st" && chmod 750 "$st" || hook_error "cannot create hook state dir $st"
     h="$(sha "$pf")"; f="$st/${sid//\//_}"
     if [[ "$(cat "$f" 2>/dev/null)" != "$h" ]]; then
       printf '%s' "$h" >"$f" 2>/dev/null

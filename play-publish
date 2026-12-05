@@ -42,6 +42,17 @@ opens a short-lived edit to read the tracks and check the notes base, then delet
 No service-account token and no Play API call happens until the release notes are final, so
 sitting in the editor cannot expire the ~1h OAuth access token or an open Play edit.
 
+When the generated git-log file is larger than 500 bytes, play-publish asks grok and agy
+(the Antigravity CLI; there is no agv binary) separately for a plain-text summary of 500
+characters or less, and prepends both, clearly labeled, ahead of the original history
+before opening the editor. If a run fails, that section says "no automated summary available"
+and a short reason; a summary longer than 500 characters is kept in full with the length in
+its label (never truncated). After the editor, label and separator lines (and a failed
+section's stock body) are stripped so they cannot be uploaded if left in; Play's en-US 500
+character limit then applies to what remains. --notes-file is used as-is (no summaries, no
+editor). --draft-notes (F-Droid changelogs) still prints only the commit list, cut at whole
+lines to 500 characters, and does not call grok or agy.
+
 Notes base (must be an ancestor of HEAD), chosen without contacting Play:
   --notes-file FILE  uses FILE; no base commit is needed
   --notes-base REV   git log REV..HEAD
@@ -91,10 +102,11 @@ any Play call. A cut exact tag (no hash) cannot be resolved back to a commit.
                describe -g<hash>, the exact tag, or an older @hash), in this repository.
                No Play call. An unusable name is an error.
   play-publish --draft-notes [--rev REV]
-               prints the notes deploy --play would put in its editor, for the commits after the
-               notes base (play tag, else <branch>-start) up to REV (default HEAD), cut at whole
-               lines to the 500-character limit. No Play call. build_app --play writes them as
-               the F-Droid changelog of a new release.
+               prints the default commit-subject list deploy --play starts from, for the commits
+               after the notes base (play tag, else <branch>-start) up to REV (default HEAD),
+               cut at whole lines to the 500-character limit. No grok/agy summaries (those are
+               only prepended for the interactive editor) and no Play call. build_app --play
+               writes them as the F-Droid changelog of a new release.
 
 F-Droid (projects with fdroid/*.yml): the bundle's build commit may be an ancestor of HEAD
 when every commit after it is a no-build commit (docs, TODO, the recipe commit build_app
@@ -102,7 +114,7 @@ when every commit after it is a no-build commit (docs, TODO, the recipe commit b
 build commit with the bundle's versionCode base (android-build-info fdroid check-release);
 otherwise nothing is uploaded.
 """
-import argparse, base64, json, os, re, shlex, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
+import argparse, base64, concurrent.futures, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 
 API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/"
 UPLOAD = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/"
@@ -504,6 +516,211 @@ def local_notes_base(notes_file, notes_base_arg):
     return base, "start-tag"
 
 
+
+SUMMARY_TRIGGER_BYTES = 500  # generate grok/agy summaries when the git-log file is larger than this
+SUMMARY_TIMEOUT_SEC = 180
+NOTES_HISTORY_SEPARATOR = "=== original commit history (edit or delete as needed) ==="
+NOTES_MARKER_RX = re.compile(
+    r"^=== (?:grok|agy) summary \(delete if not keeping(?:; \d+ characters)?\) ===$")
+NOTES_SUMMARY_PROMPT = (
+    "Summarize the following git commit subjects as Google Play Store release notes for end users. "
+    "Reply with plain text only, 500 characters or less. No title, no quotes, no markdown, "
+    "no preamble or closing. Just the summary of what changed.\n\nCommit subjects:\n%s"
+)
+
+
+def _git_toplevel():
+    p = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if p.returncode:
+        return None
+    top = p.stdout.strip()
+    return top or None
+
+
+def _config_value(path, key):
+    if not path or not os.path.isfile(path):
+        return None
+    prefix = key + "="
+    val = None
+    for line in open(path):
+        if line.startswith(prefix):
+            val = line[len(prefix):].strip()
+    if not val or val.startswith("@@"):
+        return None
+    return val
+
+
+def _find_bin(names, config_keys):
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    top = _git_toplevel()
+    cfg = os.path.join(top, "project.config") if top else None
+    for key in config_keys:
+        val = _config_value(cfg, key)
+        if not val:
+            continue
+        val = os.path.expandvars(os.path.expanduser(val))
+        if os.path.isfile(val) and os.access(val, os.X_OK):
+            return val
+    return None
+
+
+def _summary_scratch():
+    """Throwaway dir for prompt/log files. Prefer the repo sandbox/; else --work-dir. Never /tmp."""
+    candidates = []
+    top = _git_toplevel()
+    if top:
+        cfg = os.path.join(top, "project.config")
+        sd = _config_value(cfg, "sandbox_dir") if os.path.isfile(cfg) else None
+        if sd:
+            sd = os.path.expandvars(os.path.expanduser(sd))
+            if not os.path.isabs(sd):
+                sd = os.path.join(top, sd)
+            candidates.append(sd)
+        candidates.append(os.path.join(top, "sandbox"))
+    if WORK_DIR:
+        candidates.append(WORK_DIR)
+    seen = set()
+    for d in candidates:
+        d = os.path.abspath(d)
+        if d in seen:
+            continue
+        seen.add(d)
+        if os.path.isdir(d) and os.access(d, os.W_OK):
+            return tempfile.mkdtemp(prefix="play-notes-summary-", dir=d)
+    return None
+
+
+def _short_reason(name, detail):
+    detail = (detail or "").strip() or "unknown error"
+    line = detail.splitlines()[0].strip()
+    if len(line) > 200:
+        line = line[:197] + "..."
+    return "%s: %s" % (name, line)
+
+
+def _run_summary_cmd(name, argv, cwd, timeout=SUMMARY_TIMEOUT_SEC):
+    """Return (text, reason). reason is None on success. stderr is kept for the reason only."""
+    try:
+        p = subprocess.run(argv, cwd=cwd, capture_output=True, text=True, timeout=timeout)
+    except FileNotFoundError:
+        return "", "%s not found" % name
+    except subprocess.TimeoutExpired:
+        return "", "%s timed out after %d seconds" % (name, timeout)
+    except OSError as e:
+        return "", "%s failed to start: %s" % (name, e)
+    out = (p.stdout or "").strip()
+    err = (p.stderr or "").strip()
+    if p.returncode:
+        return "", _short_reason(name, err or ("exit %d" % p.returncode))
+    if not out:
+        return "", _short_reason(name, err or "empty output")
+    return out, None
+
+
+def _summary_section(name, text, reason):
+    if reason:
+        body = "no automated summary available\n(reason: %s)" % reason
+        label = "=== %s summary (delete if not keeping) ===" % name
+    else:
+        body = text
+        if len(text) > NOTES_LIMIT:
+            label = "=== %s summary (delete if not keeping; %d characters) ===" % (name, len(text))
+        else:
+            label = "=== %s summary (delete if not keeping) ===" % name
+    return "%s\n\n%s\n" % (label, body)
+
+
+def strip_summary_markers(text):
+    """Drop prepended label/separator lines and a failed section's stock body, if left in the editor."""
+    out = []
+    lines = text.splitlines(keepends=True)
+    i = 0
+    while i < len(lines):
+        raw = lines[i].rstrip("\r\n")
+        if NOTES_MARKER_RX.match(raw) or raw == NOTES_HISTORY_SEPARATOR:
+            i += 1
+            continue
+        if raw == "no automated summary available":
+            i += 1
+            if i < len(lines) and lines[i].rstrip("\r\n").startswith("(reason:"):
+                i += 1
+            continue
+        out.append(lines[i])
+        i += 1
+    return re.sub(r"\n{3,}", "\n\n", "".join(out))
+
+
+def _agy_summary(prompt, scratch):
+    bin_path = _find_bin(["agy"], ["antigravity_bin"])
+    if not bin_path:
+        return "", "agy not found on PATH or in project.config antigravity_bin"
+    log_path = os.path.join(scratch, "agy.log")
+    argv = [bin_path, "--print", prompt, "--mode", "plan", "--sandbox",
+            "--output-format", "text", "--disable-slash-commands", "--log-file", log_path]
+    return _run_summary_cmd("agy", argv, scratch)
+
+
+def _grok_summary(prompt, scratch):
+    bin_path = _find_bin(["grok"], ["grok_bin", "grok_bin_default"])
+    if not bin_path:
+        return "", "grok not found on PATH or in project.config grok_bin / grok_bin_default"
+    prompt_path = os.path.join(scratch, "grok-prompt.txt")
+    with open(prompt_path, "w") as f:
+        f.write(prompt)
+    argv = [bin_path, "--prompt-file", prompt_path, "--output-format", "plain",
+            "--no-memory", "--no-subagents", "--disable-web-search",
+            "--permission-mode", "plan", "--sandbox", "read-only",
+            "--max-turns", "1", "--verbatim", "--cwd", scratch]
+    return _run_summary_cmd("grok", argv, scratch)
+
+
+def prepend_notes_summaries(path):
+    """If the notes file is larger than 500 bytes, prepend labeled grok and agy summaries in place."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        die("cannot stat notes file %s: %s" % (path, e))
+    if size <= SUMMARY_TRIGGER_BYTES:
+        return
+    try:
+        original = open(path).read()
+    except OSError as e:
+        die("cannot read notes file %s: %s" % (path, e))
+    print("Commit history is %d bytes (over %d); asking grok and agy for summaries of 500 characters or less"
+          % (size, SUMMARY_TRIGGER_BYTES))
+    prompt = NOTES_SUMMARY_PROMPT % original
+    scratch = _summary_scratch()
+    if scratch is None:
+        grok_text, grok_reason = "", "no writable sandbox/ or --work-dir for scratch files"
+        agy_text, agy_reason = "", grok_reason
+    else:
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fg = pool.submit(_grok_summary, prompt, scratch)
+                fa = pool.submit(_agy_summary, prompt, scratch)
+                grok_text, grok_reason = fg.result()
+                agy_text, agy_reason = fa.result()
+        finally:
+            shutil.rmtree(scratch)
+    if grok_reason:
+        print("grok summary: no automated summary available (%s)" % grok_reason)
+    else:
+        print("grok summary: %d characters" % len(grok_text))
+    if agy_reason:
+        print("agy summary: no automated summary available (%s)" % agy_reason)
+    else:
+        print("agy summary: %d characters" % len(agy_text))
+    combined = (
+        _summary_section("grok", grok_text, grok_reason) + "\n"
+        + _summary_section("agy", agy_text, agy_reason) + "\n"
+        + NOTES_HISTORY_SEPARATOR + "\n\n" + original
+    )
+    with open(path, "w") as f:
+        f.write(combined)
+
 def get_notes(base, notes_file):
     if notes_file:
         try:
@@ -530,10 +747,11 @@ def get_notes(base, notes_file):
     with os.fdopen(fd, "w") as f:
         f.write("".join("- %s\n" % s for s in kept))
     try:
+        prepend_notes_summaries(path)
         while True:
             if subprocess.run(editor + [path]).returncode:
                 die("editor '%s' exited non-zero; nothing uploaded" % " ".join(editor))
-            text = open(path).read().strip()
+            text = strip_summary_markers(open(path).read()).strip()
             if not text:
                 die("release notes are empty; nothing uploaded")
             if len(text) <= NOTES_LIMIT:
@@ -691,7 +909,7 @@ def main():
     ap.add_argument("--aapt2", required=True, metavar="PATH", help="aapt2 binary, to read the bundle manifest")
     ap.add_argument("--key", required=True, metavar="SA.json", help="service-account key file")
     nb = ap.add_mutually_exclusive_group()
-    nb.add_argument("--notes-file", metavar="FILE", help="release notes (default: computed from the commits)")
+    nb.add_argument("--notes-file", metavar="FILE", help="release notes as-is (default: git log in the editor, with grok/agy summaries when over 500 bytes)")
     nb.add_argument("--notes-base", metavar="REV",
                     help="compute the notes from REV..HEAD instead of the local play tag (or <branch>-start)")
     ap.add_argument("--dry-run", action="store_true", help="finalize notes, read Play, delete the edit (no upload)")

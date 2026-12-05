@@ -5,6 +5,7 @@
 #
 # Usage:
 #   ./build_app [-s|--standard] [-t|--test] [-u|--unit-test] [-p|--play|--bundle] [-T|--release-tag NAME]
+#               [--keep-build-temp]
 #               [-c|--signing-config FILE] [-K|--release-keystore V] [-A|--release-key-alias V]
 #               [-B|--release-bundle-task V] [-P|--release-bundle-path V] [-G|--release-gradle-args V]
 #               ["Commit Message" | "@msg_file.txt"] [file1 file2 ...] [-- gradle-flag ...]
@@ -25,6 +26,16 @@
 #                       versionName is exactly NAME. No prompt. Absent: no release tag. With
 #                       --play the tag is on the versionCode bump; without it, on the commit
 #                       the builds use. A failed run deletes that tag. A bump commit stays.
+#     --keep-build-temp
+#                       debugging: keep this run's temp state instead of removing it. At exit,
+#                       on success, failure, INT and TERM, the run stops its Gradle daemon, waits
+#                       for it to exit, and removes its private daemon registry
+#                       (.gradle-home/daemon-run.<pid>) and its JVM test temp dir
+#                       (.gradle-home/build-app-tmp.<pid>). With this flag both are renamed to
+#                       kept-daemon-run.<pid> and kept-build-app-tmp.<pid> (printed at exit).
+#                       The start of every run removes the daemon-run.* and build-app-tmp.* of
+#                       runs that died without their trap (SIGKILL, OOM); kept-* is never
+#                       removed by build_app.
 #   Single-user Play signing (no project.config; refused when one exists), passed explicitly:
 #     -c, --signing-config FILE   key=value lines: release_keystore, release_key_alias,
 #                             release_bundle_task, release_bundle_path, release_gradle_args
@@ -47,7 +58,8 @@
 #   single-user mode: no sudo re-exec, no group checks, no permission model, orch_root = this
 #   worktree, Gradle cache in ./.gradle-home. It says so when it starts.
 #   JVM unit tests use .gradle-home/build-app-tmp.<pid> (java.io.tmpdir and
-#   TMPDIR). That directory is removed when the run ends. /tmp is not used.
+#   TMPDIR). That directory is removed when the run ends (unless --keep-build-temp). /tmp is
+#   not used.
 #
 #   Order of work:
 #     1. Check the config for every selected build. If the Play build is selected (also by
@@ -172,9 +184,9 @@ check_bundle_path() {  # release_bundle_path must be relative and inside the wor
 }
 
 # Help before re-exec, JDK lookup, or any build. A failure here is left for the parser below.
-USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-u] [-p] [-N] [-T NAME] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
+USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-u] [-p] [-N] [-T NAME] [--keep-build-temp] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
 _BA_GETOPT_O='+hstupNT:c:K:A:B:P:G:'
-_BA_GETOPT_L='help,standard,test,unit-test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:'
+_BA_GETOPT_L='help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:'
 _ba_usage() {
   cat <<EOF
 $USAGE_LINE
@@ -195,6 +207,8 @@ options:
                                (docs, TODO, logs, recipe) changed: this run's commit, or an
                                empty one, gets the trailer 'Version-Name: new'
   -T, --release-tag NAME       annotated tag on the commit these builds use (implies -N)
+      --keep-build-temp        debugging: keep the run's daemon registry and test temp dir
+                               (kept-daemon-run.<pid>, kept-build-app-tmp.<pid>), not remove them
   -c, --signing-config FILE    single-user Play signing: key=value file
   -K, --release-keystore V     single-user Play signing: release_keystore
   -A, --release-key-alias V    single-user Play signing: release_key_alias
@@ -302,7 +316,7 @@ moving_tag_name() {
 _ba_play_will_run() {
   local parsed a pre=() flag_seen=0 play=0
   local o="${_BA_GETOPT_O:-+hstupNT:c:K:A:B:P:G:}"
-  local l="${_BA_GETOPT_L:-help,standard,test,unit-test,play,bundle,new-version,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:}"
+  local l="${_BA_GETOPT_L:-help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:}"
   for a in "$@"; do
     [ "$a" = "--" ] && break
     pre+=("$a")
@@ -556,6 +570,7 @@ FLAG_SEEN=false
 RELEASE_TAG=""
 RELEASE_TAG_CREATED=false
 FORCE_NEW_VERSION=false  # -N/--new-version, or implied by --release-tag
+KEEP_BUILD_TEMP=false    # --keep-build-temp: keep the run's daemon registry and test temp dir
 # Single-user Play signing, given explicitly (no implicit lookup): --signing-config FILE and/or
 # --release-keystore/--release-key-alias/--release-bundle-task/--release-bundle-path/
 # --release-gradle-args VALUE. Stored as SIGN_<key>; a key given twice is an error.
@@ -652,6 +667,7 @@ while true; do
     -u|--unit-test) BUILD_UNIT=true; FLAG_SEEN=true; shift ;;
     -p|--play|--bundle) BUILD_PLAY=true; FLAG_SEEN=true; shift ;;
     -N|--new-version) FORCE_NEW_VERSION=true; shift ;;
+    --keep-build-temp) KEEP_BUILD_TEMP=true; shift ;;
     -T|--release-tag)
       _ba_need "$1" "${2:-}"
       if [ -n "$RELEASE_TAG" ]; then
@@ -1484,7 +1500,9 @@ _AAPT2=$(ve_aapt2_from_sdk "$_BA_HERE") || exit 1
 # Extracted Maven aapt2 copies lose +x (see ve_aapt2_from_sdk); restore it where missing.
 # A copy this user cannot chmod stops the build with chmod's own error.
 if [ -n "${GRADLE_USER_HOME:-}" ] && [ -d "$GRADLE_USER_HOME" ]; then
-  find "$GRADLE_USER_HOME" -type f -name aapt2 ! -perm -u+rx,g+rx -exec chmod u+rx,g+rx {} + || exit 1
+  # (Not inside a run's daemon-run.*/build-app-tmp.*: a dead run's 700 directories are the sweep's.)
+  find "$GRADLE_USER_HOME" \( -name 'daemon-run.*' -o -name 'build-app-tmp.*' \) -prune -o \
+    -type f -name aapt2 ! -perm -u+rx,g+rx -exec chmod u+rx,g+rx {} + || exit 1
 fi
 ve_reset_gradle_daemon_dir || exit 1
 unset GRADLE_OPTS
@@ -1506,10 +1524,73 @@ fi
 # in-memory caches after the first). Its registry is private to this run:
 # $GRADLE_USER_HOME/daemon-run.<pid>. 'gradlew --stop' with the same registry stops only this
 # run's daemon, not another build_app in this worktree, and not other worktrees (their
-# GRADLE_USER_HOME differs). The EXIT trap (also on INT/TERM) stops it, success or failure. The
-# idle timeout (10 min) is the backstop only for a build_app killed with SIGKILL.
+# GRADLE_USER_HOME differs). The EXIT trap (also on INT/TERM) stops it, waits for it to exit and
+# removes the registry and the test temp dir (--keep-build-temp keeps them), success or failure.
+# A build_app killed with SIGKILL leaves them: the idle timeout (10 min) ends its daemon, and the
+# next run's sweep_stale_build_temp removes the dirs.
 # org.gradle.daemon=false in gradle.properties is overridden by --daemon.
 DAEMON_REGISTRY="$GRADLE_USER_HOME/daemon-run.$$"
+# gradle_daemon_alive PID: PID is a running Gradle daemon (a reused pid is not).
+gradle_daemon_alive() { [ -r "/proc/$1/cmdline" ] && grep -aq GradleDaemon "/proc/$1/cmdline"; }
+# registry_daemon_pids DIR: pids of the daemons that logged under registry DIR
+# (DIR/<gradle version>/daemon-<pid>.out.log).
+registry_daemon_pids() {
+  local f p
+  for f in "$1"/*/daemon-*.out.log; do
+    [ -e "$f" ] || continue
+    p=${f##*/daemon-}
+    printf '%s\n' "${p%.out.log}"
+  done
+}
+# wait_daemons_exit DIR SECONDS: 0 when every daemon logged under DIR has exited, 1 after SECONDS.
+wait_daemons_exit() {
+  local i p live
+  for ((i = 0; i <= $2 * 5; i++)); do
+    live=""
+    for p in $(registry_daemon_pids "$1"); do
+      if gradle_daemon_alive "$p"; then live="$live $p"; fi
+    done
+    [ -z "$live" ] && return 0
+    sleep 0.2
+  done
+  return 1
+}
+# rm_tree DIR: remove DIR. Gradle makes some directories 700 and tools leave read-only ones, so on
+# a failure its owner makes the tree writable and removes it again. A tree this user does not own
+# stays, with the error printed (no sudo, no other workaround).
+rm_tree() {
+  local err
+  err=$(rm -rf "$1" 2>&1) && return 0
+  err=$(chmod -R u+rwX "$1" 2>&1 && rm -rf "$1" 2>&1) && return 0
+  printf '%s\n' "$err" >&2
+  return 1
+}
+# A build_app killed without its trap (SIGKILL, OOM) leaves daemon-run.<pid> and
+# build-app-tmp.<pid>. Remove those whose build_app is gone and whose daemon has exited; kept-*
+# (--keep-build-temp) is never matched. A failure to remove one is a warning: this build goes on.
+sweep_stale_build_temp() {
+  local d pid p live
+  for d in "$GRADLE_USER_HOME"/daemon-run.* "$GRADLE_USER_HOME"/build-app-tmp.*; do
+    [ -e "$d" ] || continue
+    pid=${d##*.}
+    case "$pid" in ''|*[!0-9]*) continue ;; esac
+    [ -d "/proc/$pid" ] && continue
+    live=""
+    for p in $(registry_daemon_pids "$d"); do
+      if gradle_daemon_alive "$p"; then live="$live $p"; fi
+    done
+    if [ -n "$live" ]; then
+      echo "NOTE: $d is from a build_app that died (pid $pid); its Gradle daemon (pid$live) still runs (idle timeout 10 minutes). A later run removes it." >&2
+      continue
+    fi
+    if rm_tree "$d"; then
+      echo "Removed $d (left by a build_app that died without cleaning up)."
+    else
+      echo "WARNING: cannot remove $d (owner $(stat -c %U "$d")); this build continues." >&2
+    fi
+  done
+}
+sweep_stale_build_temp
 if [ -e "$DAEMON_REGISTRY" ]; then
   echo "ERROR: $DAEMON_REGISTRY already exists (a stale run with this pid); remove it." >&2
   exit 1
@@ -1557,9 +1638,19 @@ gradle.taskGraph.whenReady { g ->
 }
 EOF
 DAEMON_PROPS=( -Dorg.gradle.daemon.registry.base="$DAEMON_REGISTRY" -Dorg.gradle.daemon.idletimeout=600000 -Djava.io.tmpdir="$BUILD_APP_TMP" )
+# keep_build_temp DIR NAME: --keep-build-temp: DIR becomes kept-NAME.<pid>; 1 when that fails.
+keep_build_temp() {
+  local to="$GRADLE_USER_HOME/kept-$2.$$"
+  if mv "$1" "$to"; then
+    echo "Kept for debugging (--keep-build-temp): $to"
+  else
+    echo "ERROR: cannot keep $1 as $to" >&2
+    return 1
+  fi
+}
 stop_gradle_daemon() {
   # One exit at the end: a failed --stop or removal must not skip the remaining cleanup.
-  local rc=$? out status
+  local rc=$? out status p stuck=false
   trap - EXIT INT TERM
   play_bump_note "$rc"
   status=$rc
@@ -1576,14 +1667,41 @@ stop_gradle_daemon() {
       echo "Gradle daemon stopped (this run's only)."
     fi
   fi
-  if ! rm -rf "$DAEMON_REGISTRY"; then
-    echo "ERROR: cannot remove $DAEMON_REGISTRY" >&2
-    if [ "$status" -eq 0 ]; then status=1; fi
-  fi
-  if [ -n "${BUILD_APP_TMP:-}" ] && [ -d "$BUILD_APP_TMP" ]; then
-    if ! rm -rf "$BUILD_APP_TMP"; then
-      echo "ERROR: cannot remove $BUILD_APP_TMP" >&2
+  # --stop returns before the daemon JVM has exited, and until it has it keeps writing under the
+  # registry (removing the registry then fails with 'Directory not empty' and leaves a 700
+  # directory behind). Also covers a daemon that never registered (the build was interrupted
+  # while it started): its pid is in its log name. Wait, then SIGTERM what is left (only a
+  # process that is still a Gradle daemon, found in this run's own registry).
+  if ! wait_daemons_exit "$DAEMON_REGISTRY" 30; then
+    for p in $(registry_daemon_pids "$DAEMON_REGISTRY"); do
+      if gradle_daemon_alive "$p"; then
+        echo "WARNING: this run's Gradle daemon (pid $p) is still running 30 s after --stop; sending SIGTERM." >&2
+        kill "$p" || echo "WARNING: could not signal pid $p." >&2
+      fi
+    done
+    if ! wait_daemons_exit "$DAEMON_REGISTRY" 15; then
+      echo "ERROR: this run's Gradle daemon is still running; $DAEMON_REGISTRY stays (a later build_app removes it once the daemon has exited)." >&2
+      stuck=true
       if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+  fi
+  if [ "$KEEP_BUILD_TEMP" = true ]; then
+    if [ "$stuck" = false ] && ! keep_build_temp "$DAEMON_REGISTRY" daemon-run; then
+      if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+    if [ -n "${BUILD_APP_TMP:-}" ] && [ -d "$BUILD_APP_TMP" ] && ! keep_build_temp "$BUILD_APP_TMP" build-app-tmp; then
+      if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+  else
+    if [ "$stuck" = false ] && ! rm_tree "$DAEMON_REGISTRY"; then
+      echo "ERROR: cannot remove $DAEMON_REGISTRY" >&2
+      if [ "$status" -eq 0 ]; then status=1; fi
+    fi
+    if [ -n "${BUILD_APP_TMP:-}" ] && [ -d "$BUILD_APP_TMP" ]; then
+      if ! rm_tree "$BUILD_APP_TMP"; then
+        echo "ERROR: cannot remove $BUILD_APP_TMP" >&2
+        if [ "$status" -eq 0 ]; then status=1; fi
+      fi
     fi
   fi
   exit "$status"

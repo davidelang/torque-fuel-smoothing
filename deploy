@@ -56,7 +56,13 @@
 #                  With --play: release notes from FILE instead of $EDITOR (vi when unset) on the git log
 #                  since the local play / <branch>/play tag (else <branch>-start), minus subjects matching
 #                  play-notes-exclude(.local) (en-US, max 500 characters; over it, Enter re-edits).
-#                  No base commit is needed with FILE.
+#                  No base commit is needed with FILE. FILE is used as-is (no grok/agy summaries).
+#                  When the generated git-log file is larger than 500 bytes, play-publish asks grok
+#                  and agy (the Antigravity CLI) separately for a plain-text summary of 500 characters
+#                  or less and prepends both, labeled, before the editor; a failed run's section says
+#                  "no automated summary available" and a short reason. After the editor, label and
+#                  separator lines are stripped so they are not uploaded if left in, then the 500
+#                  character Play limit is applied. --draft-notes (F-Droid) is the commit list only.
 #     -B, --notes-base REV
 #                  With --play: start the git-log notes after REV instead of the local
 #                  play / <branch>/play tag. REV must be an ancestor of HEAD. Not with --notes-file.
