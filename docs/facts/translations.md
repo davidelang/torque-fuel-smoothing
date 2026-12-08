@@ -14,6 +14,8 @@ Every user-visible string comes from one of these sites.
 
 Resource names are generated. Call sites do not use `R.string`.
 
+A sentence in a JSON file has no call site, so its name comes from its content: a fixed prefix plus the first 16 hex digits of a SHA-256 of its kind, optional context tag and exact English (every form, for a plural). The project's facts name the files and keys that hold translatable text, and the prefix. Names are recomputed on every build. No file remembers them, and the build writes no tracked file. Identical English with the same context is one entry and one translation, including when an `S()` call uses the same text. A context tag separates identical English that needs different translations. Two texts with one name fail the build. Changed English is a new key: it shows in English until translated, and `i18n-outstanding` lists it. Code reaches JSON text through a generated lookup by its English, never a hand-written resource name.
+
 Developer docs stay English. Text shown on the app's own screens is an app string, not part of the manual.
 
 ## Catalog
