@@ -370,8 +370,11 @@ if [ "$play" -eq 1 ]; then
     echo "ERROR: cannot locate the SDK aapt2 (sdk.dir in local.properties, or ANDROID_HOME) to read the bundle" >&2
     exit 1
   fi
-  # Scratch files (release-notes edit file, manifest copy for aapt2) stay in the worktree's build
-  # output next to play.json, never in /tmp.
+  # --work-dir is still passed (play-publish requires it) but scratch files are not written
+  # there: the release-notes edit file, its vi swap, the aapt2 manifest copy and the grok/agy
+  # prompt scratch go in the repo sandbox/, which dlang owns. app/build is the builder's
+  # (ai-coder) perm-checked area; a dlang-owned play-notes-* left there by a closed terminal
+  # made the next build_app refuse. Never /tmp.
   PLAY_WORK="$(pwd)/app/build/outputs/build_app"
   if [ ! -d "$PLAY_WORK" ] || [ ! -w "$PLAY_WORK" ]; then
     echo "ERROR: $PLAY_WORK is missing or not writable by $(id -un) (build_app --play creates it)" >&2

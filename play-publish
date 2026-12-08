@@ -45,14 +45,20 @@ sitting in the editor cannot expire the ~1h OAuth access token or an open Play e
 When the generated git-log file is larger than 500 bytes, play-publish asks grok and agy
 (the Antigravity CLI; there is no agv binary) separately for a plain-text summary of 500
 characters or less, and prepends both, clearly labeled, ahead of the original history
-before opening the editor. The commit list is passed to grok on stdin with tools
-disabled, so it answers from the text instead of searching the tree. If a run fails, that section says "no automated summary available"
+before opening the editor. The commit list is passed to grok inline (-p) with tools
+disabled, and grok is asked for JSON so the final answer is used, not an earlier
+"Drafting..." text block that plain stdout concatenates in front of it. If a run fails, that section says "no automated summary available"
 and a short reason; a summary longer than 500 characters is kept in full with the length in
 its label (never truncated). After the editor, label and separator lines (and a failed
 section's stock body) are stripped so they cannot be uploaded if left in; Play's en-US 500
 character limit then applies to what remains. --notes-file is used as-is (no summaries, no
 editor). --draft-notes (F-Droid changelogs) still prints only the commit list, cut at whole
 lines to 500 characters, and does not call grok or agy.
+
+The release-notes edit file (and a vi swap beside it) is created in the repo sandbox/,
+not in app/build/outputs/build_app. app/build is the builder's perm-checked area, so a
+dlang-owned play-notes-* left there when the terminal closes blocks the next build_app.
+The file is removed on normal exit and on SIGHUP, SIGINT and SIGTERM.
 
 Notes base (must be an ancestor of HEAD), chosen without contacting Play:
   --notes-file FILE  uses FILE; no base commit is needed
@@ -115,7 +121,7 @@ when every commit after it is a no-build commit (docs, TODO, the recipe commit b
 build commit with the bundle's versionCode base (android-build-info fdroid check-release);
 otherwise nothing is uploaded.
 """
-import argparse, base64, concurrent.futures, json, os, re, shlex, shutil, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
+import argparse, base64, concurrent.futures, json, os, re, shlex, shutil, signal, subprocess, sys, tempfile, time, urllib.error, urllib.parse, urllib.request, zipfile
 
 API = "https://androidpublisher.googleapis.com/androidpublisher/v3/applications/"
 UPLOAD = "https://androidpublisher.googleapis.com/upload/androidpublisher/v3/applications/"
@@ -388,7 +394,10 @@ def http(method, url, body=None, ctype="application/json", auth=True, length=Non
 
 def badging(aab, aapt2):
     """applicationId, versionCode, versionName from the bundle's base manifest (proto) via aapt2."""
-    with tempfile.TemporaryDirectory(prefix="play-badging-", dir=WORK_DIR) as d:
+    scratch = _sandbox_dir()
+    if not scratch:
+        die("no writable repo sandbox/ for the manifest copy (never /tmp, never app/build)")
+    with tempfile.TemporaryDirectory(prefix="play-badging-", dir=scratch) as d:
         apk = os.path.join(d, "base.apk")
         try:
             z = zipfile.ZipFile(aab)
@@ -571,8 +580,8 @@ def _find_bin(names, config_keys):
     return None
 
 
-def _summary_scratch():
-    """Throwaway dir for prompt/log files. Prefer the repo sandbox/; else --work-dir. Never /tmp."""
+def _sandbox_dir():
+    """Writable repo sandbox/ (project.config sandbox_dir). Never app/build, never /tmp."""
     candidates = []
     top = _git_toplevel()
     if top:
@@ -584,8 +593,6 @@ def _summary_scratch():
                 sd = os.path.join(top, sd)
             candidates.append(sd)
         candidates.append(os.path.join(top, "sandbox"))
-    if WORK_DIR:
-        candidates.append(WORK_DIR)
     seen = set()
     for d in candidates:
         d = os.path.abspath(d)
@@ -593,7 +600,15 @@ def _summary_scratch():
             continue
         seen.add(d)
         if os.path.isdir(d) and os.access(d, os.W_OK):
-            return tempfile.mkdtemp(prefix="play-notes-summary-", dir=d)
+            return d
+    return None
+
+
+def _summary_scratch():
+    """Throwaway dir for prompt/log files, in the repo sandbox/. Never /tmp, never app/build."""
+    d = _sandbox_dir()
+    if d:
+        return tempfile.mkdtemp(prefix="play-notes-summary-", dir=d)
     return None
 
 
@@ -695,13 +710,32 @@ def _grok_summary(prompt, scratch):
     # harmless tool and then remove it, plus Agent so no subagents are spawned.
     # The answer should be turn 1; max-turns is 3 so a single leftover tool call
     # cannot spend the only turn.
-    argv = [bin_path, "--output-format", "plain",
+    # JSON, not plain: plain stdout concatenates every assistant text block, so a
+    # leading "Drafting..." sentence is glued onto the release notes (wifi-mapper,
+    # 2026-12-07). The JSON "text" field is the final answer only.
+    argv = [bin_path, "--output-format", "json",
             "--no-memory", "--no-subagents", "--disable-web-search",
             "--tools", "todo_write", "--disallowed-tools", "todo_write,Agent",
             "--permission-mode", "plan", "--sandbox", "read-only",
             "--max-turns", str(SUMMARY_MAX_TURNS), "--effort", "low",
             "--verbatim", "--cwd", scratch, "-p", prompt]
-    return _run_summary_cmd("grok", argv, scratch)
+    text, reason = _run_summary_cmd("grok", argv, scratch)
+    if reason:
+        return text, reason
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        return "", "grok: output was not JSON"
+    if not isinstance(obj, dict):
+        return "", "grok: JSON output was not an object"
+    if obj.get("is_error"):
+        return "", _short_reason("grok", str(obj.get("result") or obj.get("text") or "error"))
+    final = obj.get("text")
+    if not isinstance(final, str) or not final.strip():
+        final = obj.get("result")
+    if not isinstance(final, str) or not final.strip():
+        return "", "grok: JSON output had no text"
+    return final.strip(), None
 
 
 def prepend_notes_summaries(path):
@@ -721,7 +755,7 @@ def prepend_notes_summaries(path):
     prompt = NOTES_SUMMARY_PROMPT % original
     scratch = _summary_scratch()
     if scratch is None:
-        grok_text, grok_reason = "", "no writable sandbox/ or --work-dir for scratch files"
+        grok_text, grok_reason = "", "no writable repo sandbox/ for scratch files"
         agy_text, agy_reason = "", grok_reason
     else:
         try:
@@ -748,6 +782,52 @@ def prepend_notes_summaries(path):
     with open(path, "w") as f:
         f.write(combined)
 
+
+_NOTES_TEMPS = []
+_NOTES_EDITORS = []
+_NOTES_SIGNALS_INSTALLED = False
+
+
+def _notes_swap_paths(path):
+    d, b = os.path.split(path)
+    return [os.path.join(d, "." + b + ".swp"), os.path.join(d, b + ".swp")]
+
+
+def _cleanup_notes_temps():
+    """Remove the notes edit file and a vi swap beside it. Missing files are already gone."""
+    for proc in list(_NOTES_EDITORS):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+    for path in list(_NOTES_TEMPS):
+        for victim in [path] + _notes_swap_paths(path):
+            try:
+                os.unlink(victim)
+            except FileNotFoundError:
+                pass
+        if path in _NOTES_TEMPS:
+            _NOTES_TEMPS.remove(path)
+
+
+def _notes_signal(signum, frame):
+    _cleanup_notes_temps()
+    # Restore the default and re-raise so the exit status is the signal's.
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
+
+
+def _install_notes_signal_cleanup():
+    global _NOTES_SIGNALS_INSTALLED
+    if _NOTES_SIGNALS_INSTALLED:
+        return
+    for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, _notes_signal)
+    _NOTES_SIGNALS_INSTALLED = True
+
+
 def get_notes(base, notes_file):
     if notes_file:
         try:
@@ -770,13 +850,25 @@ def get_notes(base, notes_file):
     else:
         # Unset or empty EDITOR means vi, with a status line showing the live character count.
         editor = ["vi", "-c", r"set laststatus=2 statusline=%%f\ \ %%{wordcount().chars}/%d\ chars" % NOTES_LIMIT]
-    fd, path = tempfile.mkstemp(prefix="play-notes-", suffix=".txt", dir=WORK_DIR)
+    notes_dir = _sandbox_dir()
+    if not notes_dir:
+        die("no writable repo sandbox/ for the release-notes edit file (never /tmp; app/build is perm-checked and owned by the builder)")
+    fd, path = tempfile.mkstemp(prefix="play-notes-", suffix=".txt", dir=notes_dir)
     with os.fdopen(fd, "w") as f:
         f.write("".join("- %s\n" % s for s in kept))
+    _NOTES_TEMPS.append(path)
+    _install_notes_signal_cleanup()
     try:
         prepend_notes_summaries(path)
         while True:
-            if subprocess.run(editor + [path]).returncode:
+            proc = subprocess.Popen(editor + [path])
+            _NOTES_EDITORS.append(proc)
+            try:
+                rc = proc.wait()
+            finally:
+                if proc in _NOTES_EDITORS:
+                    _NOTES_EDITORS.remove(proc)
+            if rc:
                 die("editor '%s' exited non-zero; nothing uploaded" % " ".join(editor))
             text = strip_summary_markers(open(path).read()).strip()
             if not text:
@@ -789,7 +881,7 @@ def get_notes(base, notes_file):
             except EOFError:
                 die("release notes are over %d characters and there is no terminal to re-edit; nothing uploaded" % NOTES_LIMIT)
     finally:
-        os.unlink(path)
+        _cleanup_notes_temps()
 
 def exclude_patterns():
     """Regexes (one per line, # comments) for commit subjects left out of generated notes:
@@ -940,7 +1032,7 @@ def main():
     nb.add_argument("--notes-base", metavar="REV",
                     help="compute the notes from REV..HEAD instead of the local play tag (or <branch>-start)")
     ap.add_argument("--dry-run", action="store_true", help="finalize notes, read Play, delete the edit (no upload)")
-    ap.add_argument("--work-dir", required=True, metavar="DIR", help="scratch dir for the notes file and manifest copy (never /tmp)")
+    ap.add_argument("--work-dir", required=True, metavar="DIR", help="accepted for callers; scratch files go in the repo sandbox/, not here (never /tmp)")
     a = ap.parse_args()
     global WORK_DIR
     if not (os.path.isdir(a.work_dir) and os.access(a.work_dir, os.W_OK)):
