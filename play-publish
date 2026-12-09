@@ -43,13 +43,18 @@ No service-account token and no Play API call happens until the release notes ar
 sitting in the editor cannot expire the ~1h OAuth access token or an open Play edit.
 
 When the generated git-log file is larger than 500 bytes, play-publish asks grok and agy
-(the Antigravity CLI; there is no agv binary) separately for a plain-text summary of 500
-characters or less, and prepends both, clearly labeled, ahead of the original history
-before opening the editor. The commit list is passed to grok inline (-p) with tools
+(the Antigravity CLI; there is no agv binary) separately for a plain-text summary (500
+characters is a hard limit), and prepends both, clearly labeled, ahead of the original history
+before opening the editor. A summary over 500 characters (Unicode characters, trimmed)
+gets one follow-up call to the same tool that states its actual
+character count and asks it to rewrite that summary within the 500-character hard
+limit; a rewrite of 500 or less is used, otherwise the shorter of the two is
+kept and its label says "N characters, over the 500 limit; trim before keeping".
+The commit list is passed to grok inline (-p) with tools
 disabled, and grok is asked for JSON so the final answer is used, not an earlier
 "Drafting..." text block that plain stdout concatenates in front of it. If a run fails, that section says "no automated summary available"
-and a short reason; a summary longer than 500 characters is kept in full with the length in
-its label (never truncated). After the editor, label and separator lines (and a failed
+and a short reason (no rewrite); an over-length summary is kept in full (never
+truncated). After the editor, label and separator lines (and a failed
 section's stock body) are stripped so they cannot be uploaded if left in; Play's en-US 500
 character limit then applies to what remains. --notes-file is used as-is (no summaries, no
 editor). --draft-notes (F-Droid changelogs) still prints only the commit list, cut at whole
@@ -532,13 +537,27 @@ SUMMARY_TIMEOUT_SEC = 180
 # Tools are disabled, so the summary should be turn 1. 3 is enough that a single
 # leftover tool call cannot spend the only turn (the wifi-mapper failure).
 SUMMARY_MAX_TURNS = 3
+SUMMARY_LIMIT_CHARS = NOTES_LIMIT  # each summary must be 500 characters or less (Unicode characters)
 NOTES_HISTORY_SEPARATOR = "=== original commit history (edit or delete as needed) ==="
+# "=== grok summary (delete if not keeping) ===", the old over-length form
+# "(delete if not keeping; 612 characters)", and the new
+# "(612 characters, over the 500 limit; trim before keeping)".
 NOTES_MARKER_RX = re.compile(
-    r"^=== (?:grok|agy) summary \(delete if not keeping(?:; \d+ characters)?\) ===$")
+    r"^=== (?:grok|agy) summary \((?:delete if not keeping(?:; \d+ characters)?"
+    r"|\d+ characters, over the \d+ limit; trim before keeping)\) ===$")
 NOTES_SUMMARY_PROMPT = (
     "Summarize the following git commit subjects as Google Play Store release notes for end users. "
-    "Reply with plain text only, 500 characters or less. No title, no quotes, no markdown, "
+    "500 characters is a hard limit: the summary must be 500 characters or less, and anything "
+    "longer is rejected. Reply with plain text only. No title, no quotes, no markdown, "
     "no preamble or closing. Just the summary of what changed.\n\nCommit subjects:\n%s"
+)
+# Built by concatenation: the draft text may contain '%' and must not go through %-formatting.
+NOTES_REWRITE_PROMPT_HEAD = (
+    "The following draft Google Play Store release notes are %d characters long. "
+    "500 characters is a hard limit: the summary must be 500 characters or less, and anything "
+    "longer is rejected. Rewrite the draft so it is within that limit, keeping the most important "
+    "changes. Reply with plain text only. No title, no quotes, no markdown, "
+    "no preamble or closing. Just the rewritten summary.\n\nDraft:\n"
 )
 
 
@@ -631,11 +650,22 @@ def _summary_cmd_env(scratch):
     return env
 
 
+def _stderr_path(name, scratch):
+    """This tool's own stderr capture file in the summary scratch dir (removed with it)."""
+    return os.path.join(scratch, "%s.stderr" % name)
+
+
 def _run_summary_cmd(name, argv, cwd, timeout=SUMMARY_TIMEOUT_SEC, stdin=None):
-    """Return (text, reason). reason is None on success. stderr is kept for the reason only."""
+    """Return (text, reason). reason is None on success.
+
+    stderr goes to <scratch>/<name>.stderr, appended, so grok and agy (which run at the
+    same time) never interleave on the terminal and a rewrite's stderr follows the first
+    call's. prepend_notes_summaries prints each file labeled before removing the scratch.
+    """
     try:
-        p = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True,
-                           timeout=timeout, env=_summary_cmd_env(cwd))
+        with open(_stderr_path(name, cwd), "a") as errf:
+            p = subprocess.run(argv, cwd=cwd, input=stdin, stdout=subprocess.PIPE, stderr=errf,
+                               timeout=timeout, env=_summary_cmd_env(cwd), text=True)
     except FileNotFoundError:
         return "", "%s not found" % name
     except subprocess.TimeoutExpired:
@@ -643,7 +673,7 @@ def _run_summary_cmd(name, argv, cwd, timeout=SUMMARY_TIMEOUT_SEC, stdin=None):
     except OSError as e:
         return "", "%s failed to start: %s" % (name, e)
     out = (p.stdout or "").strip()
-    err = (p.stderr or "").strip()
+    err = _read_stderr(name, cwd)
     if p.returncode:
         return "", _short_reason(name, err or ("exit %d" % p.returncode))
     if not out:
@@ -657,8 +687,9 @@ def _summary_section(name, text, reason):
         label = "=== %s summary (delete if not keeping) ===" % name
     else:
         body = text
-        if len(text) > NOTES_LIMIT:
-            label = "=== %s summary (delete if not keeping; %d characters) ===" % (name, len(text))
+        if len(text) > SUMMARY_LIMIT_CHARS:
+            label = ("=== %s summary (%d characters, over the %d limit; trim before keeping) ==="
+                     % (name, len(text), SUMMARY_LIMIT_CHARS))
         else:
             label = "=== %s summary (delete if not keeping) ===" % name
     return "%s\n\n%s\n" % (label, body)
@@ -682,6 +713,14 @@ def strip_summary_markers(text):
         out.append(lines[i])
         i += 1
     return re.sub(r"\n{3,}", "\n\n", "".join(out))
+
+
+def _read_stderr(name, scratch):
+    try:
+        with open(_stderr_path(name, scratch), errors="replace") as f:
+            return f.read().strip()
+    except FileNotFoundError:
+        return ""
 
 
 def _agy_summary(prompt, scratch):
@@ -738,6 +777,53 @@ def _grok_summary(prompt, scratch):
     return final.strip(), None
 
 
+def _rewrite_prompt(text):
+    return NOTES_REWRITE_PROMPT_HEAD % len(text) + text
+
+
+def _fit_summary(name, text, reason, caller, scratch):
+    """One follow-up call to the same tool when its summary is over 500 characters.
+
+    Returns (text, reason, note). A first-call failure is returned unchanged (no retry).
+    Lengths are Unicode characters of the stripped text. If the retry is 500 or less it
+    is used; if the retry is still over 500 the shorter of the two is kept; if the retry
+    fails the original is kept. Nothing is truncated.
+    """
+    if reason:
+        return text, reason, None
+    text = text.strip()
+    n = len(text)
+    if n <= SUMMARY_LIMIT_CHARS:
+        return text, None, None
+    retry_text, retry_reason = caller(_rewrite_prompt(text), scratch)
+    if not retry_reason:
+        retry_text = (retry_text or "").strip()
+        if not retry_text:
+            retry_reason = "%s: empty output" % name
+    if retry_reason:
+        note = ("%s summary is %d characters (over %d); rewrite failed (%s); keeping the original"
+                % (name, n, SUMMARY_LIMIT_CHARS, retry_reason))
+        return text, None, note
+    m = len(retry_text)
+    if m <= SUMMARY_LIMIT_CHARS:
+        note = ("%s summary was %d characters (over %d); rewrite is %d characters"
+                % (name, n, SUMMARY_LIMIT_CHARS, m))
+        return retry_text, None, note
+    if m < n:
+        note = ("%s summary was %d characters; rewrite is %d characters, still over %d; keeping the rewrite"
+                % (name, n, m, SUMMARY_LIMIT_CHARS))
+        return retry_text, None, note
+    note = ("%s summary is %d characters; rewrite is %d characters, still over %d; keeping the original"
+            % (name, n, m, SUMMARY_LIMIT_CHARS))
+    return text, None, note
+
+
+def _summary_chain(name, caller, prompt, scratch):
+    """One tool's first call, then its one rewrite if the summary is over 500 characters."""
+    text, reason = caller(prompt, scratch)
+    return _fit_summary(name, text, reason, caller, scratch)
+
+
 def prepend_notes_summaries(path):
     """If the notes file is larger than 500 bytes, prepend labeled grok and agy summaries in place."""
     try:
@@ -754,26 +840,41 @@ def prepend_notes_summaries(path):
           % (size, SUMMARY_TRIGGER_BYTES))
     prompt = NOTES_SUMMARY_PROMPT % original
     scratch = _summary_scratch()
+    grok_note = agy_note = None
+    grok_stderr = agy_stderr = ""
     if scratch is None:
         grok_text, grok_reason = "", "no writable repo sandbox/ for scratch files"
         agy_text, agy_reason = "", grok_reason
     else:
         try:
+            # One thread per tool: the tool's first call and, if it is over 500 characters,
+            # its one rewrite run back to back in that thread. grok and agy run at the same
+            # time, so wall time is about the slower tool's chain, not the sum, and a fast
+            # tool's rewrite does not wait for the slower tool's first call.
             with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-                fg = pool.submit(_grok_summary, prompt, scratch)
-                fa = pool.submit(_agy_summary, prompt, scratch)
-                grok_text, grok_reason = fg.result()
-                agy_text, agy_reason = fa.result()
+                fg = pool.submit(_summary_chain, "grok", _grok_summary, prompt, scratch)
+                fa = pool.submit(_summary_chain, "agy", _agy_summary, prompt, scratch)
+                grok_text, grok_reason, grok_note = fg.result()
+                agy_text, agy_reason, agy_note = fa.result()
+            grok_stderr = _read_stderr("grok", scratch)
+            agy_stderr = _read_stderr("agy", scratch)
         finally:
             shutil.rmtree(scratch)
-    if grok_reason:
-        print("grok summary: no automated summary available (%s)" % grok_reason)
-    else:
-        print("grok summary: %d characters" % len(grok_text))
-    if agy_reason:
-        print("agy summary: no automated summary available (%s)" % agy_reason)
-    else:
-        print("agy summary: %d characters" % len(agy_text))
+    for name, text, reason, note, err in (("grok", grok_text, grok_reason, grok_note, grok_stderr),
+                                         ("agy", agy_text, agy_reason, agy_note, agy_stderr)):
+        if reason:
+            print("%s summary: no automated summary available (%s)" % (name, reason))
+        elif note:
+            print(note)
+            if len(text) > SUMMARY_LIMIT_CHARS:
+                print("%s summary: %d characters, over the %d limit; trim before keeping"
+                      % (name, len(text), SUMMARY_LIMIT_CHARS))
+        else:
+            print("%s summary: %d characters" % (name, len(text)))
+        if err:
+            print("--- %s stderr ---" % name)
+            print(err)
+            print("--- end %s stderr ---" % name)
     combined = (
         _summary_section("grok", grok_text, grok_reason) + "\n"
         + _summary_section("agy", agy_text, agy_reason) + "\n"
