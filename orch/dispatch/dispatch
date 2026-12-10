@@ -10,15 +10,25 @@
 # DISPATCH_WORKTREE set; it must run AGENT-ARGV. A hook that refuses before the agent starts
 # prints the reason on stderr, nothing on stdout, and exits 127: the job ends BLOCKED, no retry.
 #
-# Done: an executor session is done when its last STATUS line is SUCCESS (COMPLETE, DONE), it
-# added a commit (the retry may instead find HEAD already ahead of the job's base), and
-# <worktree>/orch/done-check exits 0. Exit 1 there is not done (line 1 is the reason); any other
-# exit is an error and the job ends BLOCKED. STATUS: BLOCKED or NEEDS-INPUT ends the job BLOCKED.
-# A session that ends not done gets one fresh retry. Nothing is ever reset.
+# Start: before the first session of a job the dispatcher, without a model, (1) refuses to start
+# when the tree has changed tracked files or untracked files (ENGINEERING_LOG.md, TODO.md and
+# project-facts.md excepted) unless the plan has a 'Leftovers:' line: FAILURE 'LEFTOVERS ...' with
+# the lists and the last job, for the planner's recovery plan; (2) runs <worktree>/orch/exec-preflight
+# PLAN (failure: BLOCKED, not started); (3) appends the plan's start line to ENGINEERING_LOG.md with
+# orch/append-to-engineering-log (not for a 'Pin bump:' plan); and puts 'PREFLIGHT OK' and a short
+# project-facts summary into the prompt. A plan with 'Doc-only: yes' runs at 40 turns, effort
+# medium (unless -t/-e were given).
 #
-# Reviews: at most 3 blocking cycles per job. After a FAIL a fresh session fixes from the full
-# review (review-N.md), then the range is reviewed again. As many problems (PROBLEMS: N) as the
-# review before or more, or a third FAIL, ends the job FAILURE with the review history. When the
+# Done: an executor session is done when its last STATUS line is SUCCESS (COMPLETE, DONE), it
+# added a commit, and <worktree>/orch/done-check exits 0. Exit 1 there is not done (line 1 is the
+# reason); any other exit is an error and the job ends BLOCKED. STATUS: BLOCKED or NEEDS-INPUT ends
+# the job BLOCKED. A session that ends not done (or hits the turn cap) is not retried: FAILURE to
+# the planner with its last reply and git status; its uncommitted work stays. Nothing is ever reset.
+#
+# Reviews: at most 2 blocking reviews per job. After a FAIL one fresh session fixes from the full
+# review (review-1.md), then the range is reviewed again. A second FAIL ends the job FAILURE
+# 'COMMITTED <range>, review FAIL n' with all findings and the review history. Each review prompt
+# carries the done check's line (the build, with the Build line's tests). When the
 # diag lets this node send REVIEW, the review goes over the channel and this node waits for the
 # reply with the same REF; otherwise it runs in-process. Replies use the diag's verbs (COMPLETE /
 # FAILURE / BLOCKED / STOPPED; REVIEW-PASS / -FAIL / -ERROR), each only where the diag allows it.
@@ -53,7 +63,7 @@ cycles: the comment at the top of orch/dispatch/dispatch, and docs/dispatch-wrap
   -u, --rules FILE       role card (default: roles/ROLE.md in the worktree)
   --agent-bin PATH       agent program the backend runs (default grok / agy)
   -w, --review-launch CMD  launch hook for in-process reviews (default: the same hook)
-  --retry-effort LEVEL   executor: effort for the one retry
+  --retry-effort LEVEL   accepted and ignored (there is no retry session any more)
   --failure-log-dir DIR  executor: on FAILURE write DATE-PLAN-rounds.md and -reviews.md here
   --review-timeout SEC   executor: wait for a channel review verdict (default 3600)
   -L, --log-dir DIR      job logs (default DIAGDIR/dispatch/NODE-or-ROLE)
@@ -178,7 +188,7 @@ show_settings() {
   say "  launch=$LAUNCH backend=$(cfg "$ROLE" backend grok-build) model=$(cfg "$ROLE" model '') effort=$(cfg "$ROLE" effort '') max_turns=$(cfg "$ROLE" max_turns 80) timeout=$(cfg "$ROLE" timeout 0)"
   say "  rules=$(role_card "$ROLE" '') logs=$LOG_DIR"
   if [[ "$ROLE" == executor ]]; then
-    say "  review cycles: at most $MAX_REVIEW_CYCLES, stop early unless problems drop; not-done sessions: one retry; no resets. done_check=$DONE_CHECK retry_effort=${RETRY_EFFORT:-same} failure_log_dir=${FAILURE_LOG_DIR:-none}"
+    say "  reviews: at most $MAX_REVIEW_CYCLES (one fix round); not-done sessions: no retry, to the planner; no resets. done_check=$DONE_CHECK preflight=$WORKTREE/orch/exec-preflight failure_log_dir=${FAILURE_LOG_DIR:-none}"
     for n in "${REVIEWS[@]}"; do
       say "  review $n: role=reviewer mode=$(review_mode "$n") node=$(review_node "$n") timeout=${REVIEW_TIMEOUT}s in-process rules=$(role_card reviewer "$n")"
     done
@@ -206,6 +216,7 @@ run_agent() {
   B_MODEL=$(cfg "$role" model "" "$review"); B_EFFORT=$(cfg "$role" effort "" "$review")
   [[ -z "$review" && -n "${EFFORT_OVERRIDE:-}" ]] && B_EFFORT="$EFFORT_OVERRIDE"
   B_MAX_TURNS=$(cfg "$role" max_turns 80 "$review"); B_ACCESS="$access"
+  [[ -z "$review" && -n "${TURNS_OVERRIDE:-}" ]] && B_MAX_TURNS="$TURNS_OVERRIDE"
   B_AGENT_BIN="$AGENT_BIN"
   B_ROLE="$role"
   BACKEND_ARGV=()
@@ -266,7 +277,8 @@ run_review() {
   V_FILE="$dir/verdict.txt"; V_STATUS=ERROR; V_REASON=""
   case "$role" in
     tester) say_prompt "$dir/prompt.txt" "Test $range against $plan." ;;
-    *) say_prompt "$dir/prompt.txt" "Review $range against $plan." ;;
+    *) say_prompt "$dir/prompt.txt" "Review $range against $plan."
+       build_result "$dir" >>"$dir/prompt.txt" ;;
   esac
   h0=$(git_head); d0=$(git_dirty)
   run_agent "$role" "$name" "$dir" "$dir/prompt.txt"
@@ -290,6 +302,95 @@ run_review() {
   esac
 }
 
+# build_result DIR: the lines a review prompt gets about the build and its tests, which the dispatcher
+# (not the reviewer) runs: orch/done-check's line 1 (DONE means the Build line built HEAD green, with
+# the tests that line runs) and the Build line. No done check in the worktree: says so.
+build_result() {
+  local dir="$1" out rc=0 b
+  if [[ -x "$WORKTREE/orch/done-check" ]]; then
+    out=$(cd -- "$WORKTREE" && ./orch/done-check </dev/null 2>"$dir/build-result.err") || rc=$?
+    case "$rc" in
+      0|1) printf 'Build and tests (run by the dispatcher, do not run them): %s\n' "${out%%$'\n'*}" ;;
+      *) printf 'Build and tests: the dispatcher could not tell (orch/done-check exited %s: %s)\n' "$rc" "$(head -n 1 "$dir/build-result.err")" ;;
+    esac
+  else
+    printf 'Build and tests: no orch/done-check in this worktree, so no build result\n'
+  fi
+  b=$(facts_lines | grep -m 1 -E '^- (\*\*)?Build:' || [[ $? == 1 ]])
+  if [[ -n "$b" ]]; then printf 'Build line (its tests are the ones that ran): %s\n' "${b:0:300}"; fi
+}
+
+# facts_lines: the build, commit and test lines of the worktree's project-facts.md (nothing when absent)
+facts_lines() {
+  local f="$WORKTREE/project-facts.md"
+  [[ -f "$f" ]] || return 0
+  grep -E '^- (\*\*)?(Build type|Build|Commit|Test build|Unit tests)(:\*\*|\*\*:|:)|^Project-wide capabilities:' "$f" || [[ $? == 1 ]]
+}
+
+# plan_header PLAN KEY: the value of the plan's 'KEY: value' header line ('**KEY:**' too), '' when none
+plan_header() {
+  sed -n -E "s/^(\*\*)?$2:(\*\*)?[[:space:]]*(.*)$/\3/p" "$1" | head -n 1 | tr -d '\r'
+}
+
+# leftovers: changed tracked paths and untracked paths ('?? path'), one per line, git status --porcelain,
+# without ENGINEERING_LOG.md, TODO.md and project-facts.md (agent-written logs, not leftovers).
+leftovers() {
+  local out
+  out=$(git -C "$WORKTREE" status --porcelain) || die "git status in $WORKTREE failed (git's message is above)"
+  [[ -n "$out" ]] || return 0
+  printf '%s\n' "$out" | grep -v -E '^.. (work-history/)?(ENGINEERING_LOG\.md|TODO\.md|project-facts\.md)$' || [[ $? == 1 ]]
+}
+
+# last_job_line: the newest earlier job directory in LOG_DIR (not JOB_DIR) with its plan and result
+last_job_line() {
+  local listing d plan res
+  listing=$(find "$LOG_DIR" -mindepth 2 -maxdepth 2 -name job.txt -printf '%T@ %h\n') || die "cannot list $LOG_DIR (find's message is above)"
+  while IFS= read -r d; do
+    [[ -n "$d" && "$d" != "$JOB_DIR" ]] || continue
+    plan=$(sed -n 's/^plan=//p' "$d/job.txt" | head -n 1); res=$(sed -n 's/^result=//p' "$d/job.txt" | tail -n 1)
+    printf 'last job %s (plan %s, result %s)\n' "$d" "${plan:-?}" "${res:-unknown: it did not finish}"; return 0
+  done < <(printf '%s\n' "$listing" | sort -rn | cut -d' ' -f2-)
+  printf 'no earlier job in %s\n' "$LOG_DIR"
+}
+
+# job_start PLAN KIND JOB PROMPT -> S_KIND ok|failure|blocked, S_REASON. Without a model: the leftover
+# check (not for a redo), orch/exec-preflight, the engineering-log start line (not for a redo or a
+# 'Pin bump:' plan); then 'PREFLIGHT OK' and the facts summary are appended to PROMPT.
+job_start() {
+  local plan="$1" kind="$2" job="$3" prompt="$4" left keep pre rc=0 pin entry
+  S_KIND=ok; S_REASON=""
+  keep=$(plan_header "$plan" Leftovers)
+  if [[ "$kind" != redo ]]; then
+    left=$(leftovers)
+    if [[ -n "$left" && -z "$keep" ]]; then
+      S_KIND=failure
+      S_REASON="LEFTOVERS job not started: the tree has changes or untracked files and the plan has no 'Leftovers:' line. Changed tracked files: $(awk '!/^\?\?/ { printf "%s ", substr($0, 4) }' <<<"$left")| untracked files: $(awk '/^\?\?/ { printf "%s ", substr($0, 4) }' <<<"$left")| $(last_job_line). Nothing was reverted or deleted; the planner writes the recovery plan."
+      printf 'leftovers:\n%s\n' "$left" >"$job/leftovers.txt"
+      return 0
+    fi
+  fi
+  [[ $DRY == 1 ]] && { printf 'PREFLIGHT dry run (nothing run)\n' >>"$prompt"; return 0; }
+  [[ -x "$WORKTREE/orch/exec-preflight" ]] || { S_KIND=blocked; S_REASON="PREFLIGHT not run: $WORKTREE/orch/exec-preflight is missing or not executable"; return 0; }
+  pre=$(cd -- "$WORKTREE" && ./orch/exec-preflight "$plan" </dev/null 2>"$job/preflight.err") || rc=$?
+  printf '%s\n' "$pre" >"$job/preflight.out"
+  if [[ $rc != 0 ]]; then
+    S_KIND=blocked; S_REASON="PREFLIGHT FAILED (exit $rc): $(head -n 1 "$job/preflight.err") (see $job/preflight.err); not started"; return 0
+  fi
+  pin=$(plan_header "$plan" "Pin bump")
+  if [[ "$kind" != redo && -z "$pin" ]]; then
+    entry="## $(date +%F) - Start $(basename -- "$plan" .md) (dispatcher job $(basename -- "$job"))"
+    if ! (cd -- "$WORKTREE" && ./orch/append-to-engineering-log "$entry" </dev/null >"$job/englog.out" 2>"$job/englog.err"); then
+      S_KIND=blocked; S_REASON="PREFLIGHT engineering-log start line failed: $(head -n 1 "$job/englog.err") (see $job/englog.err); not started"; return 0
+    fi
+  fi
+  {
+    printf 'PREFLIGHT OK (%s)\n' "$(grep -E '^(branch|worktree|plan_stamp)=' <<<"$pre" | tr '\n' ' ' | sed 's/ $//')"
+    if [[ "$kind" != redo && -z "$pin" ]]; then printf 'The start line is in ENGINEERING_LOG.md (uncommitted): include ENGINEERING_LOG.md in your Commit line.\n'; fi
+    if [[ -n "$keep" ]]; then printf 'Leftovers the plan takes over (Leftovers: %s):\n%s\n' "$keep" "$(leftovers)"; fi
+    printf 'Project facts:\n%s\n' "$(facts_lines | cut -c1-300 | head -n 8)"
+  } >>"$prompt"
+}
+
 # ---------------------------------------------------------- executor job
 # run_done_check WORD BASE DIR -> D_KIND complete|failure|blocked, D_REASON. orch/done-check in the
 # worktree, read afresh at every check, from the worktree, no arguments, DISPATCH_JOB_BASE = the job's
@@ -310,22 +411,9 @@ run_done_check() {
   esac
 }
 
-# head_ahead_of BASE HEAD: 0 when HEAD is a commit on top of BASE (BASE an ancestor, not equal), 1 when not.
-# BASE 'none' (the job started in a repository with no commit) is passed by any commit. Any other git
-# failure is an error, said by git, and ends the dispatcher.
-head_ahead_of() {
-  local b="$1" h="$2" rc=0
-  [[ "$h" != "$b" ]] || return 1
-  [[ "$b" == none ]] && return 0
-  git -C "$WORKTREE" merge-base --is-ancestor "$b" "$h" || rc=$?
-  case "$rc" in 0) return 0 ;; 1) return 1 ;; *) die "git merge-base --is-ancestor $b $h failed (status $rc; git's message is above)" ;; esac
-}
-
 # check_done START_HEAD JOB_BASE DIR KIND -> D_KIND complete|failure|blocked, D_REASON
-# (DIR: the session's log dir; orch/done-check's stdout and stderr are kept there. KIND: original|redo|fix|retry,
-# what the session was.) Every session must add a commit, except the retry (the one session after a session
-# that ended not done): it finds work already finished, so it is done with no new commit when HEAD is
-# ahead of the job's base (the commit at job start, not the start of this round) and the done check passes.
+# (DIR: the session's log dir; orch/done-check's stdout and stderr are kept there. KIND: original|redo|fix,
+# what the session was.) Every session must add a commit.
 check_done() {
   local start="$1" base="$2" dir="$3" kind="$4" st word rest head
   if [[ $A_RC -eq 124 ]]; then D_KIND=failure; D_REASON="agent timed out"; return; fi
@@ -341,28 +429,23 @@ check_done() {
   esac
   head=$(git_head)
   if [[ "$(cfg executor require_commit yes)" == yes && "$head" == "$start" ]]; then
-    if [[ "$kind" != retry ]]; then
-      D_KIND=failure; D_REASON="STATUS: $word but no new commit; treated as not done"; return
-    fi
-    if ! head_ahead_of "$base" "$head"; then
-      D_KIND=failure; D_REASON="STATUS: $word but no new commit, and HEAD ${head:0:12} is not ahead of the job's base ${base:0:12}; treated as not done"; return
-    fi
+    D_KIND=failure; D_REASON="STATUS: $word but no new commit; treated as not done"; return
   fi
   run_done_check "$word" "$base" "$dir"
 }
 
 # ------------------------------------------------------------------ review cycles
-# A job gets at most MAX_REVIEW_CYCLES blocking reviews. After a FAIL a fresh executor
-# session gets the full review to fix, then the range is reviewed again. A FAIL that reports
-# as many problems (PROBLEMS: N) as the review before it or more, or a FAIL on the last
-# cycle, goes back to the sender with the review history: FAILURE.
+# A job gets at most MAX_REVIEW_CYCLES (2) blocking reviews: after a FAIL one fresh executor
+# session gets the full review to fix (the one fix round), then the range is reviewed again. A FAIL
+# on the second review goes back to the sender: FAILURE 'COMMITTED <range>, review FAIL n' with all
+# findings and the review history; the planner writes a new plan for them.
 # (BLOCKED is for something outside the code preventing progress: the agent's own STATUS:
 # BLOCKED, a done check that errs, or an agent that never started, i.e. the launch hook exited
 # 126/127 with nothing on stdout; none is retried.) Build-blocking slips (a missed reference,
 # a typo) are the agent's to fix inside its own session; the dispatcher counts no strikes.
-# A session that ends not done gets one fresh retry per job; a second one goes back to the
-# sender. The dispatcher never resets the worktree.
-MAX_REVIEW_CYCLES=3
+# A session that ends not done goes back to the sender (no retry); its uncommitted work stays.
+# The dispatcher never resets the worktree.
+MAX_REVIEW_CYCLES=2
 
 # problem_count FILE: N from the last 'PROBLEMS: N' line ('' if none)
 problem_count() {
@@ -494,7 +577,7 @@ fail_job() {
 # first session finishes that job and every review covers BASE..HEAD, so commits the interrupted run
 # made are reviewed too.
 run_executor_job() {
-  local plan="$1" step="${2:-the beginning}" job="$3" base="${4:-}" redo_of="${5:-}" before round=0 cycle=0 retried=0
+  local plan="$1" step="${2:-the beginning}" job="$3" base="${4:-}" redo_of="${5:-}" before round=0 cycle=0
   local from=""
   case "${2:-}" in ""|none|"the beginning"|beginning) ;; *) from=" from step $2" ;; esac
   local dir start kind="original" verdict_file="" prev="" n hist
@@ -504,18 +587,29 @@ run_executor_job() {
   printf 'plan=%s\nfrom_step=%s\nrecorded_head=%s\n' "$plan" "$step" "$before" >"$job/job.txt"
   [[ -n "$redo_of" ]] && printf 'redo_of=%s\n' "$redo_of" >>"$job/job.txt"
   hist="$job/review-history.md"
+  TURNS_OVERRIDE=""; DOC_EFFORT=""
+  if [[ "$(plan_header "$plan" Doc-only)" =~ ^[Yy]es ]]; then
+    [[ -n "${CFG_CLI[max_turns]+x}" ]] || TURNS_OVERRIDE=40
+    [[ -n "${CFG_CLI[effort]+x}" ]] || DOC_EFFORT=medium
+    say "DOC-ONLY plan: max turns ${TURNS_OVERRIDE:-$(cfg executor max_turns 80)}, effort ${DOC_EFFORT:-$(cfg executor effort '')}"
+  fi
   while true; do
     round=$((round + 1))
     dir="$job/r$round-executor"; mkdir -p "$dir"
-    EFFORT_OVERRIDE=""
+    EFFORT_OVERRIDE="$DOC_EFFORT"
     case "$kind" in
       original) say_prompt "$dir/prompt.txt" "Implement $plan$from." ;;
       redo) say_prompt "$dir/prompt.txt" "Finish $plan$from. An earlier dispatcher run was cut off before it finished; the commits since $before may already hold part of the work (its logs: $redo_of), and a build or test it started may still be running." ;;
-      fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (review $cycle of $MAX_REVIEW_CYCLES of $before..HEAD against $plan)." ;;
-      retry) EFFORT_OVERRIDE="$RETRY_EFFORT"
-        say_prompt "$dir/prompt.txt" "Finish $plan$from. The previous session stopped without finishing (${D_REASON//$'\n'/ }); its last reply is $verdict_file." ;;
+      fix) say_prompt "$dir/prompt.txt" "Fix the issues in $verdict_file (the one fix round after review 1 of $before..HEAD against $plan)." ;;
     esac
-    say "ROUND $round: $kind session (review cycle $((cycle + 1)) of $MAX_REVIEW_CYCLES${EFFORT_OVERRIDE:+, effort $EFFORT_OVERRIDE})"
+    if [[ $round == 1 ]]; then
+      job_start "$plan" "$kind" "$job" "$dir/prompt.txt"
+      case "$S_KIND" in
+        failure) J_KIND=failure; J_REASON="$S_REASON"; return ;;
+        blocked) J_KIND=blocked; J_REASON="$S_REASON"; return ;;
+      esac
+    fi
+    say "ROUND $round: $kind session (review $((cycle + 1)) of at most $MAX_REVIEW_CYCLES${EFFORT_OVERRIDE:+, effort $EFFORT_OVERRIDE})"
     start=$(git_head)
     run_agent executor "" "$dir" "$dir/prompt.txt"
     # The agent never started: something outside the code. Not retried (a retry fails the same way).
@@ -526,14 +620,10 @@ run_executor_job() {
       blocked) J_KIND=blocked; J_REASON="round $round: $D_REASON"; return ;;
       failure)
         ROUND_LINES+=("round $round: ${D_REASON//$'\n'/ }")
-        if [[ $retried == 1 ]]; then
-          J_RANGE="$before..$(git_head)"; [[ -f "$hist" ]] && J_HIST="$hist"
-          fail_job "executor session ended not done twice (see $dir/result.txt)${prev:+; reviews so far: $hist}" "$plan" "$hist"
-          return
-        fi
-        retried=1; kind=retry; verdict_file="$dir/result.txt"
-        say "NOT DONE round $round: $D_REASON; one fresh retry"
-        continue ;;
+        J_RANGE="$before..$(git_head)"; [[ -f "$hist" ]] && J_HIST="$hist"
+        say "NOT DONE round $round: $D_REASON; no retry, to the planner (uncommitted work kept)"
+        fail_job "executor session ended not done; no retry. Last reply: $dir/result.txt. git status: $(git -C "$WORKTREE" status --short | tr '\n' ';' | cut -c1-600)${prev:+; reviews so far: $hist}. Uncommitted work is kept." "$plan" "$hist"
+        return ;;
     esac
     cycle=$((cycle + 1))
     blocking_reviews "$cycle" "$job/r$round" "$plan" "$before..$(git_head)"
@@ -553,17 +643,14 @@ run_executor_job() {
         "$cycle" "$R_NAME" "$n" "$before..$(git_head)" "$job/review-$cycle.md"
       cat -- "$V_FILE"; printf '\n'; } >>"$hist"
     J_HIST="$hist"
-    say "REVIEW CYCLE $cycle of $MAX_REVIEW_CYCLES: FAIL, $n problems${prev:+ (cycle $((cycle - 1)): $prev)}"
-    ROUND_LINES+=("round $round: session done; review cycle $cycle by $R_NAME found $n problems (see $job/review-$cycle.md)")
-    if [[ -n "$prev" ]] && (( n >= prev )); then
-      J_REASON="review cycle $cycle found $n problems, not fewer than the $prev before"
-    elif (( cycle >= MAX_REVIEW_CYCLES )); then
-      J_REASON="review cycle $cycle of $MAX_REVIEW_CYCLES still fails with $n problems"
-    else
+    say "REVIEW $cycle of $MAX_REVIEW_CYCLES: FAIL, $n problems"
+    ROUND_LINES+=("round $round: session done; review $cycle by $R_NAME found $n problems (see $job/review-$cycle.md)")
+    if (( cycle < MAX_REVIEW_CYCLES )); then
       prev="$n"; kind=fix; verdict_file="$job/review-$cycle.md"
       continue
     fi
-    fail_job "$J_REASON (range $before..$(git_head) left as is; review history $hist)" "$plan" "$hist"
+    J_REASON="COMMITTED $before..$(git_head), review FAIL $n after the one fix round; findings: $(awk '/^[[:space:]]*[0-9]+\./ { printf "%s ", $0 }' "$V_FILE" | cut -c1-1500)"
+    fail_job "$J_REASON (range left as is; review history $hist; the planner writes a new plan for these findings)" "$plan" "$hist"
     return
   done
 }
@@ -739,6 +826,7 @@ handle_message() {
           kind=blocked; J_REASON="redo of claimed $base: the HEAD recorded by $prev ($base_head) is not an ancestor of HEAD; not redone"
         else
           run_executor_job "${MF[PLAN]}" "${MF[FROM-STEP]:-}" "$job" "$base_head" "$prev"; kind="$J_KIND"
+          printf 'result=%s\n' "$kind" >>"$job/job.txt"
         fi ;;
       PROVIDE-EVIDENCE)
         local dir="$job/r1-evidence" h0 st=""
@@ -829,6 +917,7 @@ if [[ -n "$PLAN" ]]; then
   job="$LOG_DIR/$(date +%Y%m%d-%H%M%S)-direct"; mkdir -p "$job"
   if [[ "$ROLE" == executor ]]; then
     run_executor_job "$PLAN" "$FROM_STEP" "$job"
+    printf 'result=%s\n' "$J_KIND" >>"$job/job.txt"
     say "RESULT $J_KIND $J_REASON"
     if [[ "$J_KIND" == complete ]]; then exit 0; else exit 1; fi
   fi

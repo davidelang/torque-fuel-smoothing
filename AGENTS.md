@@ -32,8 +32,25 @@ This is the law for every agent and tool. Your role card comes from the launcher
 
 ## Retry
 - A typo-class red build (typo, missing import, syntax) is fixed in place and does not count.
-- Any other failure counts. Each approach gets an original plus two fixups. Then reset with `./orch/reset-to-builds.sh` (or `--head` for uncommitted junk) and start a new original. Not during a `/prepare-local-pr` history rewrite: there a red build revises the rewrite plan.
-- After the third reset, stop, report under the sandbox `implementation-failure-logs/`, and wait.
+- Any other red build counts. An approach gets an original plus two fixups inside the session. Then stop: end `STATUS: FAILURE <reason>` with the unmet Acceptance lines, and leave the work in the tree. Do not reset, restore, stash or delete it. Not during a `/prepare-local-pr` history rewrite: there a red build revises the rewrite plan.
+- A plan is landed when its commit is in the tree and its Aim is met in the code, whatever the review result.
+- When a review fails, the coder gets one fix round for the findings in that review. If the review after that round passes, the job is done. If it does not pass, the dispatcher reports "COMMITTED range, review FAIL n" with all findings, and the planner writes a new small plan for only those findings. There is no second fix round, and the earlier plan is never resumed or re-sent.
+- When a session ends not done or reaches the turn cap, there is no fresh retry. The job goes to the planner with the coder's last reply, git status, and the unmet Acceptance lines. Uncommitted work from that session is kept.
+
+## Leftovers
+- If tracked files are changed, or untracked files are present, when a job would start, the dispatcher does not start it. It lists the changed tracked files, the untracked files, and the job that left them, and tells the planner, which writes the recovery plan (with a `Leftovers:` line). Uncommitted `ENGINEERING_LOG.md`, `TODO.md` and `project-facts.md` changes are not leftovers. No agent reverts, restores, stashes, sets aside or deletes another plan's changes or untracked files on its own.
+- Leftover changes may be reverted only to this branch's builds tag, never to any other point. After a cleanup, the result is committed and compiles.
+- If the last job reached the turn cap or ended not done, its uncommitted work, tracked or untracked, is kept. It is not reverted, set aside or deleted, and the next step continues from it.
+- Untracked files are listed for David and checked before any of them is deleted. A cleanup does not run git clean, `./orch/reset-to-builds.sh --clean`, or any other step that deletes untracked files, unless David has approved deleting those specific files.
+
+## Tests
+- A test must not read a repository file (source, docs, manual, layouts, manifest, gradle) or check text that people read.
+- Run tests with one command. On success it prints one line, for example "TESTS PASS 402 (31s)". On failure it prints "TESTS FAIL n", the failing test names and the first error line of each.
+- When a test contradicts the plan or spec, never change production code to satisfy it. Report the test instead.
+- A plan names the specific tests it changes, and never requires a whole suite or test class written for an older requirement to pass.
+- A requirement change goes docs, then tests, then code.
+- No test is deleted without David's approval; new tests need no approval.
+- Target for every project: its unit tests are part of the build (the Build line runs them, `--unit-test` for build_app, once, not per ABI). Each project reaches that through its own test review, which David approves; until then the Build line in its `project-facts.md` stays as it is.
 
 ## Audit
 - A coder or an executor appends one JSON object, as one line, to `<sandbox>/auditlogs/<branch>.jsonl`. `<branch>` is the Current Branch in `AGENT_CONTEXT.md` (the long name from `setup_agent.sh`, such as `feature-x`), not the Agent ID (`agent-N`). A `/` in that name becomes `--` in the file name. Create `auditlogs/` if it is missing.
@@ -46,7 +63,10 @@ This is the law for every agent and tool. Your role card comes from the launcher
 - A coder makes all of a plan's changes, then commits and builds once, at the end. Each plan is one build and one review.
 - After a design or review that names several changes, write every plan for that work in the same session, before sending any of them. A plan written after the context is compacted has lost part of the design.
 - Send one plan at a time. Before sending it, re-read the current tree and anything David has said since it was written. Revise it when landed code or those instructions change what it should say.
-- Fewer plans is better. Keep combining work until a coder would lose track and retry the implementation because the plan confused it. That is when a plan is too large: report it so it can be split. The size of the change, the number of files touched, and the length of the plan are not reasons to split.
+- Pending work goes into as few plans as possible, and one plan takes work up to 10 good Acceptance lines. Uncertainty, a possible failed review, different features, or files that don't overlap are not reasons for a separate plan. A doc or spec change goes in the same plan as the code that depends on it, as its first phase, unless it alone exceeds 10 lines. Whenever the planner writes more than one plan for one piece of work, it tells David why the work could not be one plan. A planner memory note does not override this rule. A coder that fails does not recommend splitting.
+- A plan has at most 10 Acceptance lines, counting real requirements only. Boilerplate and lines that only name tests or commands do not count, and a test copied from an older requirement is not an Acceptance line. A plan names the specific tests it changes, and never requires a whole suite written for an older requirement to pass.
+- A plan names the doc sections or line ranges the coder needs to read. The coder reads each file once, in the parts it needs.
+- A plan the dispatcher must treat specially says so in one header line: `Doc-only: yes` (it changes only docs or spec text: the dispatcher caps it at 40 turns, medium effort), `Pin bump: <lib>` (no preflight log line), `Leftovers: <what to do with them>` (it knowingly starts on a tree with uncommitted changes or untracked files; see Leftovers).
 - Cite `standard-plan-compliance-block.md` by path. It and every other repo path in a plan are relative to your checkout root, never the sandbox.
 
 ## Scratch
@@ -71,4 +91,4 @@ This is the law for every agent and tool. Your role card comes from the launcher
 ## Ending a turn
 The last line of every planner, coder, and executor turn is `STATUS: SUCCESS|FAIL|BLOCKED|NEEDS-INPUT|WORKING <short note>`.
 
-Disabled built-in skills: `pr-babysit`, `execute-plan`, `design`, `check-work`, `implement`.
+Disabled built-in skills: the `[skills] disabled` list in `.grok/config.toml`.

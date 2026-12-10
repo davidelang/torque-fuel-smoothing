@@ -25,7 +25,7 @@ Reference for planners. Full rules: `AGENT_MANDATES.md`.
 
 Stay in `plans/` until David runs `/validate-plans` (including CODE LANDED). Do not archive at land.
 
-Track progress with what already exists: `./orch/plans-scope` (plans, Status, commits since), `plans/` versus `historical-plans/`, `./orch/todo-open [filter]` (open TODO items), `./orch/englog-recent` (log headers; `--show '<header>'` for one entry), and `git log`. Never read `ENGINEERING_LOG.md` or `TODO.md` whole. Do not create separate status or tracking files.
+Track progress with what already exists: `./orch/plans-scope` (plans, Status, commits since), `plans/` versus `historical-plans/`, `./orch/todo-open [filter]` (open TODO items), `./orch/englog-recent` (log headers; `--show '<header>'` for one entry), and `git log`. Never read `ENGINEERING_LOG.md` or `TODO.md` whole. The one tracking file is the planner's state file per topic (`roles/planner.md`); create no other status or tracking files.
 
 Required header on **new** plans:
 
@@ -37,8 +37,11 @@ Do not nag humans about stale DRAFT after they ordered execute — hygiene-fix o
 
 ## Scope of one plan
 
-- After a design or review that names several changes, write every plan for that work in the same session, before sending any of them. Each extra plan costs a full build and about 700k tokens. A plan written after the context is compacted has lost part of the design.
-- Fewer plans is better. Put several features, roadmap items, and follow-ups into one plan as ordered phases, including work whose files do not overlap. Stop combining when a coder would lose track and retry the implementation because the plan confused it. That is when a plan is too large. The size of the change, the number of files touched, and the length of the plan are not reasons to split.
+- After a design or review that names several changes, write every plan for that work in the same session, before sending any of them. Each extra plan costs a full build, about 4 to 6M tokens of coder work plus about 2M for review. A plan written after the context is compacted has lost part of the design.
+- Pending work goes into as few plans as possible, and one plan takes work up to 10 good Acceptance lines. Uncertainty, a possible failed review, different features, or files that don't overlap are not reasons for a separate plan. A doc or spec change goes in the same plan as the code that depends on it, as its first phase, unless it alone exceeds 10 lines. Whenever the planner writes more than one plan for one piece of work, it tells David why the work could not be one plan. A planner memory note does not override this rule. A coder that fails does not recommend splitting.
+- A plan has at most 10 Acceptance lines, counting real requirements only. Boilerplate and lines that only name tests or commands do not count, and a test copied from an older requirement is not an Acceptance line. A plan names the specific tests it changes, and never requires a whole suite written for an older requirement to pass.
+- Header lines the dispatcher reads: `Doc-only: yes`, `Pin bump: <lib>`, `Leftovers: <what to do with them>` (`AGENTS.md` Plans and Leftovers).
+- Name the doc sections or line ranges the coder must read, not whole long documents.
 - Send one plan at a time. Before sending it, re-read the current tree and anything David has said since the plan was written. Revise the plan when landed code or those instructions change what it should say. Plans from one session may touch the same files. The check before send is what updates a later plan after an earlier one lands.
 
 ## Structure
@@ -56,7 +59,7 @@ Context · Recommended Approach · Critical Files (map) · Existing utilities ·
 - **Finish greps in planning.** Never leave `unless` / `grep X` / “if that path walks…” in a plan about to be approved. Write the answer (`Kotlin: no edits.` or the exact `fun`).
 - **Critical Files is a map**, not a fence. It says where to start, as path + function or symbol. For a large file, add the line range when you have it from the current branch tip; never copy line numbers from an older note or plan. List known callers and tests when you already found them, to save the coder a search. The Aim, not this list, sets what may change.
 - **Named functions**, not “energy path.” Copy the skip/guard predicate once.
-- **Fewest phases.** Phases order the work; they are not commit or build points. One file → usually one phase. Docs last. Do not add phases so you hit ~3–8.
+- **Fewest phases.** Phases order the work; they are not commit or build points. One file → usually one phase. A doc or spec change the code depends on is the first phase. Do not add phases so you hit ~3–8.
 - **Self-contained.** Executor re-reads this file + role pack only. Do not require memory of the last CODE LANDED plan. One sentence of prior-cycle context is enough. Behavior that must stay true lives in the project's spec and policy docs and tests (project-facts.md points to them); cite those by path instead of restating them.
 
 ## Finish
@@ -73,7 +76,7 @@ Callers, routes, `NavHost` arguments, and tests of a changed name are part of th
 
 ## Engineering log
 
-`ENGINEERING_LOG.md` only grows. The commit file list includes it. The edit is one new line at the end, added with `./orch/append-to-engineering-log`. Do not replace, delete, or rewrite an existing line, and do not reset the file. A plan does not require a log line and also forbid a commit, or require a clean tree that the log line would dirty. A pin bump does not add a log line.
+`ENGINEERING_LOG.md` only grows. The dispatcher appends the plan's start line before the coder starts; the coder's commit file list includes it. Any other edit is one new line at the end, added with `./orch/append-to-engineering-log`. Do not replace, delete, or rewrite an existing line, and do not reset the file. A plan does not require a log line and also forbid a commit, or require a clean tree that the log line would dirty. A pin bump does not add a log line.
 
 ## Do not
 
@@ -84,6 +87,7 @@ Callers, routes, `NavHost` arguments, and tests of a changed name are part of th
 - Optional extra sites (“and oriented energy if it walks a seed that small”)
 - Multi-plan LANDED audit tables inside the next feature plan
 - A separate plan per feature, written only after the previous plan's coder finishes
+- A plan that requires a whole old test suite or test class to pass
 - Device forensics novels in the execution contract
 - Commit or build steps inside phases (the STANDARD BLOCK commits and builds once, at the end)
 - Restating landed behavior or "keep" rules from earlier plans (cite the spec, policy doc, or test by path)

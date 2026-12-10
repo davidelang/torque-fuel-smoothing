@@ -60,8 +60,16 @@ rules = [
   { action = "deny", tool = "bash", pattern = "git checkout -- *" },
   { action = "deny", tool = "bash", pattern = "git rebase*" },
   { action = "deny", tool = "bash", pattern = "git tag*" },
+  # reset-to-builds.sh --clean deletes untracked files: only David runs it (AGENTS.md Leftovers).
+  { action = "deny", tool = "bash", pattern = "./orch/reset-to-builds.sh*--clean*" },
+  { action = "deny", tool = "bash", pattern = "./orch/reset-to-builds.sh*-c*" },
 ]
 
 [skills]
-# Bundled skills to keep off. Do not add "review": the project skill overrides it by name.
-disabled = ["pr-babysit", "execute-plan", "design", "check-work", "implement"]
+# Bundled skills to keep off (grok 2.0.13 bundle). Do not add "review": the project skill overrides it by name.
+# Kept on: review (project override), long-running-background-tasks (builds), shared (library, not a skill).
+disabled = ["pr-babysit", "execute-plan", "design", "check-work", "implement",
+  "build-with-ai", "code-review", "create-skill", "create-workflow", "migrate-workflow", "skill-design-principles", "learn",
+  "docx", "pdf", "pptx", "imagine", "imagine-video", "remove-wall-of-text", "statusline", "threejs-frame-conventions",
+  "game-animation-frames", "game-asset-core", "game-assets", "game-character-consistency", "game-tilesets", "game-ui-icons",
+  "resume-claude", "resume-codex", "resume-cursor", "resume-grok"]

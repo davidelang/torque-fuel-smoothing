@@ -33,7 +33,7 @@ Ignore basenames listed in `$SANDBOX/validate-plans-ignore/`. One basename per l
 
 ## State first
 
-Run `./orch/plans-scope` once: every plan with Status, IGNORED / REPO-MISMATCH flags, and the commits since the plan that touch its named files. Judge intent from that; do not gather it by hand.
+Read the planner's state file for the topic (`$SANDBOX/planner-state/<topic>.md`, `roles/planner.md`) first, then run `./orch/plans-scope` once: every plan with Status, IGNORED / REPO-MISMATCH flags, and the commits since the plan that touch its named files. Judge intent from that; do not gather it by hand.
 
 ## No cap
 
@@ -48,11 +48,12 @@ David runs this, usually in the planner session that wrote the plans. Use that s
 Compare the plan's **Aim** (intent) to the current code. The Critical Files table is a map of where to look. It is not the pass condition. The Status line is not the completion test.
 
 1. Intent is in the code → the plan is completed. Stamp `Validated: YYYY-MM-DD Worktree=…` and `mv` to `$SANDBOX/historical-plans/`. Do this when Status says `DRAFT`, `APPROVED`, `BLOCKED`, `CODE LANDED`, or nothing. Implemented intent wins over a will-not-implement status.
+1a. A plan whose commit is in the tree and whose Aim is met is landed, whatever its review said (`AGENTS.md` Retry).
 2. Intent is missing or only partly in the current code. Before a gap plan or a pending report, check whether a later plan's implementation changed that code after this plan was implemented. Read later plans still in `$SANDBOX/plans/` and the git history of the code the Aim names. Do not read `$SANDBOX/historical-plans/`. That git history is only for this later-plan check. It is not the completion test in step 1.
    - A later change accounts for the difference → this is not a gap and it is not still-pending work. Do not write a gap plan that would undo the later plan. Stamp `Validated: YYYY-MM-DD Worktree=…` and `mv` to `$SANDBOX/historical-plans/`. Name the later plan or commit in chat.
    - You cannot tell "never implemented" from "implemented, then changed" → report that. Do not write a gap plan.
 3. Intent is not in the code, no later plan explains that, and the Status line or a header sentence says this plan will not be implemented → stamp `Validated: YYYY-MM-DD Worktree=… not-implemented` and `mv` to `$SANDBOX/historical-plans/not-implemented/` (`mkdir -p` on first use). Do not ask. Status words: `SUPERSEDED`, `CANCELED`, `CANCELLED`, `ABANDONED`, `WITHDRAWN`, `REJECTED`, `OBSOLETE`, `DROPPED`. A body mention of obsolete docs does not use this step.
-4. Intent is only partly in the code, and no later plan explains the missing part → report the gap and write a new DRAFT gap plan in this sandbox. One plan if the delta is small; split if the land went badly wrong. The gap plan must not undo a later plan. Leave the source in `plans/` until the human accepts the gap plan or says archive anyway.
+4. Intent is only partly in the code, and no later plan explains the missing part → report the gap and write a new DRAFT gap plan in this sandbox. One plan for the whole delta (`AGENTS.md` Plans: up to 10 good Acceptance lines; how badly the land went is not a reason for more plans). The gap plan must not undo a later plan. Leave the source in `plans/` until the human accepts the gap plan or says archive anyway.
 5. Intent is absent, no later plan explains that, and the plan is still live (`DRAFT`, `APPROVED`, `BLOCKED — needs replan`, or no will-not-implement status) → report **pending**. Leave the file.
 
 Do **not** move plans to `historical-plans/` at CODE LANDED time. This skill archives after the intent-vs-code check.
