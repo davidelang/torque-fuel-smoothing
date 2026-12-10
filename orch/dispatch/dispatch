@@ -38,6 +38,8 @@ PROG=dispatch
 HERE=$(CDPATH='' cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)
 # shellcheck source=lib/common.sh
 . "$HERE/lib/common.sh"
+# shellcheck source=lib/leftovers.sh
+. "$HERE/lib/leftovers.sh"
 
 usage() {
   cat <<'U'
@@ -332,15 +334,6 @@ plan_header() {
   sed -n -E "s/^(\*\*)?$2:(\*\*)?[[:space:]]*(.*)$/\3/p" "$1" | head -n 1 | tr -d '\r'
 }
 
-# leftovers: changed tracked paths and untracked paths ('?? path'), one per line, git status --porcelain,
-# without ENGINEERING_LOG.md, TODO.md and project-facts.md (agent-written logs, not leftovers).
-leftovers() {
-  local out
-  out=$(git -C "$WORKTREE" status --porcelain) || die "git status in $WORKTREE failed (git's message is above)"
-  [[ -n "$out" ]] || return 0
-  printf '%s\n' "$out" | grep -v -E '^.. (work-history/)?(ENGINEERING_LOG\.md|TODO\.md|project-facts\.md)$' || [[ $? == 1 ]]
-}
-
 # last_job_line: the newest earlier job directory in LOG_DIR (not JOB_DIR) with its plan and result
 last_job_line() {
   local listing d plan res
@@ -361,7 +354,10 @@ job_start() {
   S_KIND=ok; S_REASON=""
   keep=$(plan_header "$plan" Leftovers)
   if [[ "$kind" != redo ]]; then
-    left=$(leftovers)
+    if ! left=$(leftovers 2>"$job/leftovers.err"); then
+      S_KIND=blocked; S_REASON="LEFTOVER CHECK FAILED, job not started: $(head -n 1 "$job/leftovers.err") (see $job/leftovers.err)"
+      return 0
+    fi
     if [[ -n "$left" && -z "$keep" ]]; then
       S_KIND=failure
       S_REASON="LEFTOVERS job not started: the tree has changes or untracked files and the plan has no 'Leftovers:' line. Changed tracked files: $(awk '!/^\?\?/ { printf "%s ", substr($0, 4) }' <<<"$left")| untracked files: $(awk '/^\?\?/ { printf "%s ", substr($0, 4) }' <<<"$left")| $(last_job_line). Nothing was reverted or deleted; the planner writes the recovery plan."
