@@ -3,7 +3,7 @@ package com.davidlang.torque.fuelsmoothing
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-class KalmanTest {
+class FixFuelPrefsClampTest {
     @Test
     fun test53Clamp() {
         // Fill-detection settings (jump_pct, fill_settle_sec) are retired; only smoothing settings are clamped.

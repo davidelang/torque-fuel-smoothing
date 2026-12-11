@@ -13,14 +13,30 @@ class SensorLogTest {
     @Test
     fun test124NeverRequestsOrWritesPosition() {
         val req = SensorLog.request().map { it.lowercase() }
-        assertTrue(req.none { it in SensorLog.FORBIDDEN })
+        assertEquals(emptySet<String>(), req.toSet().intersect(SensorLog.FORBIDDEN))
         assertTrue("ff1005" in SensorLog.FORBIDDEN && "ff1006" in SensorLog.FORBIDDEN)
         assertEquals(listOf("ff1220", "ff1221", "ff1222", "ff1223"), req.take(4))
         val o = SensorLog.row(1000L, reply(), SensorLog.State())!!
-        val keys = o.keys().asSequence().toSet()
-        assertTrue(keys.none { it.contains("lat", true) || it.contains("lon", true) })
-        assertFalse("gpsHeight" in keys) // absolute height is never written
+        assertEquals(emptySet<String>(), positionHits(o))
         assertEquals("sensors", o.getString("event"))
+    }
+
+    /** Keys or string values that would be a latitude, longitude, forbidden PID, or absolute height. */
+    private fun positionHits(o: org.json.JSONObject): Set<String> {
+        val hit = HashSet<String>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            if (positionToken(k)) hit.add(k)
+            val v = o.get(k)
+            if (v is String && (positionToken(v) || v.lowercase() in SensorLog.FORBIDDEN)) hit.add(v)
+        }
+        return hit
+    }
+
+    private fun positionToken(s: String): Boolean {
+        val n = s.lowercase()
+        return n.contains("lat") || n.contains("lon") || n == "gpsheight"
     }
 
     @Test

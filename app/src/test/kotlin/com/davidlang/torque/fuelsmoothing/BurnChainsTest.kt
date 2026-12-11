@@ -1,5 +1,6 @@
 package com.davidlang.torque.fuelsmoothing
 
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -120,9 +121,17 @@ class BurnChainsTest {
     @Test
     fun jsonCarriesTheSummaryFields() {
         val a = B("a", 0.0).seg(600, 60.0, 90.0, 80.0).build()
-        val j = BurnChains.json(BurnChains.build(listOf(a)), 5.0)
-        for (k in listOf("startPct", "endPct", "burnedGal", "gapPct", "hard", "t0", "t1", "sessions", "endedBy")) {
-            assertTrue(k, j.contains("\"$k\":"))
-        }
+        val built = BurnChains.build(listOf(a))
+        val row = JSONObject(BurnChains.json(built, 5.0)).getJSONArray("chains").getJSONObject(0)
+        val c = built.single()
+        assertEquals(c.startPct, row.getDouble("startPct"), 0.05)
+        assertEquals(c.endPct, row.getDouble("endPct"), 0.05)
+        assertEquals(c.burnedGal, row.getDouble("burnedGal"), 0.005)
+        assertEquals(c.gapPct, row.getDouble("gapPct"), 0.05)
+        assertEquals(c.hard, row.getBoolean("hard"))
+        assertEquals(c.t0Ms, row.getLong("t0"))
+        assertEquals(c.t1Ms, row.getLong("t1"))
+        assertEquals(c.sessions, row.getInt("sessions"))
+        assertEquals(c.endedBy, row.getString("endedBy"))
     }
 }

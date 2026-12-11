@@ -4,13 +4,13 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class FixesTest {
-    private fun tmp(p: String): File = Files.createTempDirectory(p).toFile()
+    private fun tmp(p: String): File = TestTemp.dir(p)
 
     @Test
     fun test58FuelSourceDetectionCandidatesAndPerProfileDefault() {
@@ -126,10 +126,23 @@ class FixesTest {
 
     @Test
     fun test70IdentityLogIsRedacted() {
-        val fp = Fingerprint.Fp(vin = "1FDSS34L05HA12345", calId = "RZAA0F1", cvn = "AB12CD34", protocol = "ISO 15765-4")
-        val r = Fingerprint.redacted(fp)
-        assertFalse(r.contains("1FDSS34L05HA")); assertTrue(r.contains("2345"))
-        assertFalse(r.contains("RZAA0F1")); assertFalse(r.contains("AB12CD34"))
+        val vin = "1FDSS34L05HA12345"
+        val calId = "RZAA0F1"
+        val cvn = "AB12CD34"
+        val fp = Fingerprint.Fp(vin = vin, calId = calId, cvn = cvn, protocol = "ISO 15765-4")
+        val fields = redactedFields(Fingerprint.redacted(fp))
+        assertEquals("…" + vin.takeLast(4), fields["vin"])
+        assertFalse(fields.values.any { it.contains(vin) || it.contains(vin.dropLast(4)) || it.contains(calId) || it.contains(cvn) })
+        assertEquals("present", fields["cvn"])
+    }
+
+    /** `{vin=…2345,calId=#…,cvn=present,…}` from [Fingerprint.redacted]. */
+    private fun redactedFields(text: String): Map<String, String> {
+        val body = text.removePrefix("{").removeSuffix("}")
+        return body.split(',').associate { part ->
+            val i = part.indexOf('=')
+            part.substring(0, i) to part.substring(i + 1)
+        }
     }
 
     @Test
@@ -146,8 +159,10 @@ class FixesTest {
         log.sample(1000L, 49.4, "toyota_7c0_2129", null, "", 30.0, true, true, null, "TRACK", 49.4, lvlL = 63.0)
         log.sample(2000L, 49.0, "toyota_7c0_2129", null, "", 30.0, true, true, null, "TRACK", 49.0, lvlL = 62.5)
         log.sample(3000L, 48.6, "toyota_7c0_2129", null, "", 30.0, true, true, null, "TRACK", 48.6, lvlL = 62.0)
-        val lines = log.finish()
-        assertTrue(lines.joinToString("\n"), lines.any { it.contains("\"lvlL\":63,") && it.contains("\"lvl\":49.4") })
+        val lines = log.finish().map { JSONObject(it) }
+        assertTrue(lines.any { row ->
+            row.has("lvlL") && row.getDouble("lvlL") == 63.0 && row.has("lvl") && row.getDouble("lvl") == 49.4
+        })
     }
 
     @Test
@@ -206,9 +221,32 @@ class FixesTest {
 
     @Test
     fun test77VerboseIdentityLogHasNoVinCalIdCvn() {
-        val fp = Fingerprint.Fp(vin = "1FDSS34L05HA12345", calId = "RZAA0F1", cvn = "AB12CD34", protocol = "ISO 15765-4", bitmaps = mapOf("0100" to "BE3EB813"))
-        val detail = Fingerprint.toJson(fp.copy(vin = null, calId = null, cvn = null))
-        assertFalse(detail.contains("1FDSS34L") || detail.contains("RZAA0F1") || detail.contains("AB12CD34"))
+        val vin = "1FDSS34L05HA12345"
+        val calId = "RZAA0F1"
+        val cvn = "AB12CD34"
+        val fp = Fingerprint.Fp(vin = vin, calId = calId, cvn = cvn, protocol = "ISO 15765-4", bitmaps = mapOf("0100" to "BE3EB813"))
+        val detail = JSONObject(Fingerprint.toJson(fp.copy(vin = null, calId = null, cvn = null)))
+        assertTrue(detail.isNull("vin"))
+        assertTrue(detail.isNull("calId"))
+        assertTrue(detail.isNull("cvn"))
+        val leaked = jsonText(detail).filter { part ->
+            part.contains(vin) || part.contains(vin.dropLast(4)) || part.contains(calId) || part.contains(cvn)
+        }
+        assertEquals(emptyList<String>(), leaked)
+    }
+
+    private fun jsonText(o: JSONObject): List<String> {
+        val out = ArrayList<String>()
+        val keys = o.keys()
+        while (keys.hasNext()) {
+            val k = keys.next()
+            out.add(k)
+            when (val v = o.get(k)) {
+                is String -> out.add(v)
+                is JSONObject -> out.addAll(jsonText(v))
+            }
+        }
+        return out
     }
 
     @Test
@@ -266,7 +304,7 @@ class FixesTest {
 
     @Test
     fun test83LifecycleLinesMirroredToFileAndRotated() {
-        val d = Files.createTempDirectory("fslog").toFile()
+        val d = TestTemp.dir("fslog")
         FsLog.init(d)
         FsLog.i("FuelSmooth", "session open tank=1 x")
         FsLog.v("FuelSmooth", "per tick")          // verbose off: not in the file
@@ -285,7 +323,7 @@ class FixesTest {
         assertEquals("ok", Fingerprint.mergeProbes(mapOf("ford2216C1" to "no"), mapOf("ford2216C1" to "ok"), false)["ford2216C1"])
         assertEquals("NODATA".filter { it in "0123456789ABCDEF" }, Fingerprint.replyHex(listOf("NO DATA")))
         assertEquals("7F2231", Fingerprint.replyHex(listOf("7F 22 31")))
-        val pd = Files.createTempDirectory("fp").toFile()
+        val pd = TestTemp.dir("fp")
         Fingerprint.save(pd, Fingerprint.Fp(protocol = "J1850 PWM(41.6K)", probes = mapOf("ford2216C1" to "no"), sessions = 2))
         assertTrue(Fingerprint.markLive(pd, "ford_16c1")); assertFalse(Fingerprint.markLive(pd, "ford_16c1"))
         val f = Fingerprint.load(pd)

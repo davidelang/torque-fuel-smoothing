@@ -385,3 +385,5 @@ The error chart plots gallons against the gauge, and the 012F card shows the Cor
 - linearity.json uses a straight-line gauge baseline (gauge % change x Tank Est), not the active curve.
 - Rollup writes fills.jsonl (burn-chain rises) and gap.txt (gallons through the active curve and Tank Est) again, so the profile notice has content. A missing gap.txt forces a full rollup. Export for AI includes both files.
 - Migration from Kalman writes a "migrated" shadow line. ensure() writes tank-est.json and linearity.json when missing, so Tank Est is there on the first drive. The Tank Est fallback ends with profile.json tankGal ("entered"). A plain disconnect no longer blanks Tank Est.
+
+## 2026-12-10 - Start torque-test-cleanup-20261210-2127-plan (dispatcher job 20261210-232746-IMPLEMENT)

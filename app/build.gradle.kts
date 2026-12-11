@@ -10,7 +10,6 @@ import org.gradle.api.tasks.OutputDirectory
 import org.gradle.api.tasks.PathSensitive
 import org.gradle.api.tasks.PathSensitivity
 import org.gradle.api.tasks.TaskAction
-import org.gradle.api.tasks.testing.Test
 import org.gradle.process.ExecOperations
 
 plugins {
@@ -231,11 +230,6 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     // Real org.json for unit tests (android.jar ships stubs only); profile.json is edited with JSONObject.
     testImplementation("org.json:json:20240303")
-}
-
-tasks.withType<Test>().configureEach {
-    val evalDir = System.getProperty("fuelsmoothing.evalDir")
-    if (evalDir != null) systemProperty("fuelsmoothing.evalDir", evalDir)
 }
 
 // Catalog -> build-output strings and the S() resource map. Does not translate.

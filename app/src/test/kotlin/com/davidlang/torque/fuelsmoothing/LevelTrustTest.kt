@@ -5,10 +5,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class LevelTrustTest {
-    private fun tmp(): File = Files.createTempDirectory("level-trust").toFile()
+    private fun tmp(): File = TestTemp.dir("level-trust")
 
     @Test
     fun test114StaleBurnIsMaxOfFloorAndTankFraction() {

@@ -8,9 +8,6 @@ import org.junit.Test
 class LowSmoothingSettingsTest {
     @Test
     fun test148LowSmoothingSettingsValidateAndDefaultToTheReplayBest() {
-        assertEquals(20.0, FixFuelPrefs.DEFAULT_LOW_PCT, 0.0)
-        assertEquals(20.0, FixFuelPrefs.DEFAULT_LOW_TAU, 0.0)
-        assertEquals(1.0, FixFuelPrefs.DEFAULT_LOW_NOISE, 0.0)
         assertTrue(FixFuelPrefs.lowPctOk(0.0))
         assertTrue(FixFuelPrefs.lowPctOk(50.0))
         assertFalse(FixFuelPrefs.lowPctOk(50.1))

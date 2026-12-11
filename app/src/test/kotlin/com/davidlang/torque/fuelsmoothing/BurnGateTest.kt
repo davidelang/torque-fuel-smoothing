@@ -3,6 +3,7 @@ package com.davidlang.torque.fuelsmoothing
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.json.JSONObject
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -86,10 +87,10 @@ class BurnGateTest {
         log.addDelta(0.5)
         log.sample(2_000L, 55.0, "ford_16c1", 3.3, "l/hr", 0.0, true, true, null, "SKEW", 55.0)
         val lines = log.finish()
-        val rows = lines.filter { it.contains("\"lvl\"") }
-        assertTrue(rows[0], rows[0].contains("\"lvl\":-1,"))
-        assertTrue(rows[1].contains("\"lvl\":55"))
-        val dir = java.io.File("build/burn-test22").apply { deleteRecursively(); mkdirs() }
+        val rows = lines.map { JSONObject(it) }.filter { it.has("lvl") }
+        assertEquals(-1.0, rows[0].getDouble("lvl"), 0.0)
+        assertEquals(55.0, rows[1].getDouble("lvl"), 0.0)
+        val dir = TestTemp.dir("burn-test22")
         // Plus an old-format-on-phone row: lvl 0 with ok:false.
         java.io.File(dir, "s.jsonl").writeText(
             (lines + "{\"t\":3000,\"lvl\":0,\"fuelGal\":1.5,\"spd\":0,\"ok\":false,\"why\":\"missing\",\"mode\":\"HOLD\",\"sm\":0}")

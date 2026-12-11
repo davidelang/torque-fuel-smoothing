@@ -5,7 +5,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class LowRangeModeTest {
     @Test
@@ -24,7 +23,7 @@ class LowRangeModeTest {
 
     @Test
     fun test143FillCountsDownOnlyTanksTheModeLoggedAndWritesASummary() {
-        val dir = Files.createTempDirectory("lowmode").toFile()
+        val dir = TestTemp.dir("lowmode")
         val st = LowRangeState()
         LowRange.maybeActivate(st, true, 12.0, null, 10L)
         st.tank.polls = 240L
@@ -51,7 +50,7 @@ class LowRangeModeTest {
 
     @Test
     fun test144ModeStateSurvivesARestart() {
-        val dir = Files.createTempDirectory("lowmode2").toFile()
+        val dir = TestTemp.dir("lowmode2")
         val st = LowRangeState()
         LowRange.maybeActivate(st, true, 8.0, null, 10L)
         st.tank.sessions.add("1795000000000-abcd1234")

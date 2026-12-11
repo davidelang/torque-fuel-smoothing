@@ -4,7 +4,6 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 
 class TipAndTankTest {
     private val A = TipRules.Action::class
@@ -42,7 +41,7 @@ class TipAndTankTest {
 
     @Test
     fun test42TankSizeIsPerProfile() {
-        val root = Files.createTempDirectory("tank").toFile()
+        val root = TestTemp.dir("tank")
         ProfileStore.migrate(root, null, null, "Vehicle 1", 1L)
         val other = ProfileStore.createProfile(root, "Car", 2L)
         ProfileStore.setTankEntered(root, "default", "35")

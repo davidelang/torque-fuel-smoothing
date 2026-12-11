@@ -5,10 +5,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class UnassignedTest {
-    private fun tmp(): File = Files.createTempDirectory("unassigned").toFile()
+    private fun tmp(): File = TestTemp.dir("unassigned")
 
     private fun snapshot(dir: File): Map<String, String> =
         dir.walkTopDown().filter { it.isFile }.associate { it.relativeTo(dir).path to it.readText() }

@@ -8,7 +8,6 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.nio.file.Files
 
 class DataTransferTest {
     private val info = BackupManifest.Info(
@@ -19,7 +18,7 @@ class DataTransferTest {
         androidSdkInt = 35,
     )
 
-    private fun tmp(): File = Files.createTempDirectory("datatransfer").toFile()
+    private fun tmp(): File = TestTemp.dir("datatransfer")
 
     private fun bytes(s: String) = s.toByteArray(Charsets.UTF_8)
 
@@ -35,8 +34,17 @@ class DataTransferTest {
         DataTransfer.importReplace(dataDir, ByteArrayInputStream(tar), false, status, rename)
     }
 
-    @Test
-    fun test102RoundTripByteIdenticalManifestFirst() {
+    private class Exported(
+        val root: File,
+        val tar: ByteArray,
+        val raw: List<DataTransferTar.RawEntry>,
+        val body: ByteArray,
+        val longBody: ByteArray,
+        val pref: ByteArray,
+        val longPath: String,
+    )
+
+    private fun exported(): Exported {
         val root = tmp()
         val data = File(root, "data").apply { mkdirs() }
         val longName = "n".repeat(95) + ".txt"
@@ -54,28 +62,47 @@ class DataTransferTest {
         val out = ByteArrayOutputStream()
         DataTransfer.exportSnapshot(data, File(root, "nobackup"), out, info, recording = false, nowMs = 1_700_000_000_000L)
         val tar = out.toByteArray()
-        val raw = DataTransferTar.readRaw(ByteArrayInputStream(tar))
-        assertEquals(BackupManifest.NAME, raw.first().path)
+        return Exported(root, tar, DataTransferTar.readRaw(ByteArrayInputStream(tar)), body, longBody, pref, "files/$longName")
+    }
+
+    @Test
+    fun test102RoundTripByteIdenticalManifestFirst() {
+        val exp = exported()
+        assertEquals("manifest is the first entry", BackupManifest.NAME, exp.raw.first().path)
+        assertTrue(exp.longPath.toByteArray(Charsets.UTF_8).size > 100)
+        assertTrue(exp.raw.any { it.path == exp.longPath && it.data.contentEquals(exp.longBody) })
+        assertTrue(exp.raw.any { it.path == "files/sub/a.txt" && it.data.contentEquals(exp.body) })
+        assertTrue(exp.raw.any { it.path == "shared_prefs/p.xml" && it.data.contentEquals(exp.pref) })
+    }
+
+    @Test
+    fun exportOmitsPartialFiles() {
+        val raw = exported().raw
         assertTrue(raw.none { it.path.endsWith(".tmp") || it.path.endsWith(".part") })
-        val longPath = "files/$longName"
-        assertTrue(longPath.toByteArray(Charsets.UTF_8).size > 100)
-        assertTrue(raw.any { it.path == longPath && it.data.contentEquals(longBody) })
-        assertTrue(raw.any { it.path == "files/sub/a.txt" && it.data.contentEquals(body) })
-        assertTrue(raw.any { it.path == "shared_prefs/p.xml" && it.data.contentEquals(pref) })
-        val extracted = File(root, "extracted")
-        DataTransferTar.extract(ByteArrayInputStream(tar), extracted)
-        assertTrue(File(extracted, "files/sub/a.txt").readBytes().contentEquals(body))
-        assertTrue(File(extracted, longPath).readBytes().contentEquals(longBody))
-        assertTrue(File(extracted, "shared_prefs/p.xml").readBytes().contentEquals(pref))
-        val manifest = BackupManifest.decode(raw.first().data.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun extractWritesTheSameBytes() {
+        val exp = exported()
+        val extracted = File(exp.root, "extracted")
+        DataTransferTar.extract(ByteArrayInputStream(exp.tar), extracted)
+        assertTrue(File(extracted, "files/sub/a.txt").readBytes().contentEquals(exp.body))
+        assertTrue(File(extracted, exp.longPath).readBytes().contentEquals(exp.longBody))
+        assertTrue(File(extracted, "shared_prefs/p.xml").readBytes().contentEquals(exp.pref))
+    }
+
+    @Test
+    fun manifestFieldsMatchTheArchive() {
+        val exp = exported()
+        val manifest = BackupManifest.decode(exp.raw.first().data.toString(Charsets.UTF_8))
         assertEquals(BackupManifest.FORMAT, manifest.format)
         assertEquals(1, manifest.formatVersion)
         assertEquals(BackupManifest.APP_KEY, manifest.appKey)
         assertEquals(null, manifest.dbSchemaVersion)
         assertEquals(BackupManifest.EXCLUDED, manifest.excluded)
         val listed = manifest.entries.first { it.path == "files/sub/a.txt" }
-        assertEquals(body.size.toLong(), listed.bytes)
-        assertEquals(raw.first { it.path == "files/sub/a.txt" }.data.size.toLong(), listed.bytes)
+        assertEquals(exp.body.size.toLong(), listed.bytes)
+        assertEquals(exp.raw.first { it.path == "files/sub/a.txt" }.data.size.toLong(), listed.bytes)
     }
 
     @Test
@@ -135,7 +162,15 @@ class DataTransferTest {
         assertEquals("ok", status.getString("result"))
         assertTrue(status.getBoolean("manifest"))
         val lines = status.getJSONArray("mismatches")
-        assertTrue((0 until lines.length()).any { lines.getString(it).contains(wrong) })
+        assertEquals(1, lines.length())
+        val line = lines.getString(0)
+        val path = line.substringBefore(':')
+        val rest = line.substringAfter(": ")
+        assertEquals("files/a.txt", path)
+        val manifestSha = rest.removePrefix("sha256 manifest=").substringBefore(" actual=")
+        val actualSha = rest.substringAfter(" actual=")
+        assertEquals(wrong, manifestSha)
+        assertTrue(actualSha.isNotEmpty() && !actualSha.equals(wrong, ignoreCase = true))
     }
 
     @Test

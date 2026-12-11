@@ -30,13 +30,9 @@ Status file: `context.noBackupFilesDir/datatransfer/last-import.json`, read thro
 
 Keep a backup (the 20261016-1913 `plugin-data.tar` or an export). A debug build with `-Pfuelsmoothing.official=true` or `FUELSMOOTHING_OFFICIAL=1` uses `com.davidlang.torque.fuelsmoothing` and the debug keystore, so it still cannot replace a Play-signed install of that same id. A dev package is `-Pfuelsmoothing.dev.package=<applicationId>` and is a different install. Install, import, then read `/import-status`.
 
-## Eval
+## Unit tests
 
-Run from the repo root:
-
-    ./gradlew :app:testDebugUnitTest --tests com.davidlang.torque.fuelsmoothing.EndpointEvalTest -Dfuelsmoothing.evalDir="$PWD/sandbox/research/pixel6-full-20261016-1913/unpacked/files" -Pfuelsmoothing.official=true
-
-The report is `<repo root>/sandbox/research/endpoint-eval-<YYYYMMDD-HHMM>.md`. Defaults stay until David picks `ENDPOINT`, `INPUT`, and `FIT_WEAK`. A drive in that table is one connect-to-disconnect capture. A fill is a hard break inside it. Pieces are the smaller spans.
+A `testNNN` prefix is the plan-item number that added the test, not a requirement id. Missing numbers are expected.
 
 ## Piece constants
 

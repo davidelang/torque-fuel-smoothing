@@ -18,11 +18,42 @@ class FillDetectTest {
         return t0 + secs * 1000L
     }
 
+    /** Constant at-speed session long enough for one burn-chain run. */
+    private fun levelSession(name: String, t0: Double, level: Double): FuelSession {
+        val n = 80
+        val t = DoubleArray(n) { t0 + it }
+        val lvl = DoubleArray(n) { level }
+        val spd = DoubleArray(n) { 60.0 }
+        val used = DoubleArray(n) { it * 0.001 }
+        return FuelSession(name, t, lvl, lvl, used, spd, BooleanArray(n))
+    }
+
     @Test
     fun defaultsAreTheFixedLiveThresholds() {
-        assertEquals(15.0, FuelMath.LIVE_FOLLOW_PCT, 0.0)
-        assertEquals(60.0, FuelMath.FILL_SETTLE_SEC, 0.0)
-        assertEquals(5.0, FuelMath.ANALYSIS_JUMP_PCT, 0.0)
+        fun follow(delta: Double): FuelMath {
+            val m = FuelMath()
+            var t = m.run(0L, 60, 50.0) { 30.0 }
+            t = m.run(t, 65, 0.0) { 30.0 }
+            m.run(t, 25, 0.0) { 30.0 + delta }
+            return m
+        }
+        assertNotEquals(
+            "a step just under the live-follow threshold",
+            TrackMode.FILL,
+            follow(FuelMath.LIVE_FOLLOW_PCT - 0.1).mode,
+        )
+        assertEquals(
+            "a step just over the live-follow threshold",
+            TrackMode.FILL,
+            follow(FuelMath.LIVE_FOLLOW_PCT + 0.1).mode,
+        )
+        fun chains(delta: Double) = BurnChains.build(
+            listOf(levelSession("a", 0.0, 40.0), levelSession("b", 86_400.0, 40.0 + delta)),
+        )
+        assertEquals("a step just under the analysis jump", 1, chains(FuelMath.ANALYSIS_JUMP_PCT - 0.1).size)
+        val over = chains(FuelMath.ANALYSIS_JUMP_PCT + 0.1)
+        assertEquals("a step just over the analysis jump", 2, over.size)
+        assertEquals("rise", over[0].endedBy)
     }
 
     @Test
@@ -96,10 +127,10 @@ class FillDetectTest {
         t = m.run(t, 8, 0.0) { 22.0 }
         t += 300_000L
         m.ingest(44.0, 0.0, nowMs = t)
-        assertNotNull(m.stopBaseline)
-        assertEquals(22.0, m.stopBaseline!!, 1e-9)
+        assertNotNull("engine-off gap keeps a stop baseline", m.stopBaseline)
+        assertEquals("baseline is the pre-gap level", 22.0, m.stopBaseline!!, 1e-9)
         t = m.run(t + 1000L, 25, 0.0) { 44.0 }
-        assertEquals(TrackMode.FILL, m.mode)
+        assertEquals("fuel added across the gap is a fill", TrackMode.FILL, m.mode)
     }
 
     /** Like [run] but with a session fuel-used signal (gal) per sample. */

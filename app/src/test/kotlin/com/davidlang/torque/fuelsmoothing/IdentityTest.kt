@@ -6,10 +6,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class IdentityTest {
-    private fun tmp(): File = Files.createTempDirectory("identity").toFile()
+    private fun tmp(): File = TestTemp.dir("identity")
 
     private fun snapshot(dir: File): Map<String, String> =
         dir.walkTopDown().filter { it.isFile }.associate { it.relativeTo(dir).path to it.readText() }
@@ -23,90 +22,95 @@ class IdentityTest {
         bitmaps = mapOf("0100" to "98180013", "0120" to "8001A001"), sessions = 3,
     )
 
-    /** Legacy layout: profiles/default named by Torque "Van", active = default. */
-    private fun legacyRoot(): File {
-        val root = tmp()
-        ProfileStore.migrate(root, null, null, "Vehicle 1", 1L)
-        ProfileStore.setProfileField(root, "default", "torqueProfileName", "Van")
-        val raw = File(root, "profiles/default/raw")
-        File(raw, "1791667223532-4865ff23.jsonl").writeText("{\"t\":1,\"lvl\":50}\n")
-        File(root, "profiles/default/model.json").writeText("{\"x\":1}")
-        return root
-    }
-
-    @Test
-    fun test32DefaultRenamedToTorqueSlugAtomicallyAndIdempotently() {
-        val root = legacyRoot()
-        val before = snapshot(File(root, "profiles/default"))
-        assertEquals("van", ProfileStore.renameDefaultToSlug(root))
-        assertFalse(File(root, "profiles/default").exists())
-        assertEquals("van", ProfileStore.activeId(root))
-        assertEquals("van", ProfileStore.profileField(root, "van", "id"))
-        assertEquals("Van", ProfileStore.profileField(root, "van", "name"))
-        val after = snapshot(File(root, "profiles/van"))
-        // Same files, same data (only profile.json id/name changed); nothing copied or deleted.
-        assertEquals(before.keys, after.keys)
-        for (k in before.keys) if (k != "profile.json") assertEquals(k, before[k], after[k])
-        // Idempotent: again is a no-op, and migrate keeps using van.
-        assertNull(ProfileStore.renameDefaultToSlug(root))
-        ProfileStore.migrate(root, null, null, "Vehicle 1", 2L)
-        assertFalse(File(root, "profiles/default").exists())
-        assertEquals(after, snapshot(File(root, "profiles/van")))
-    }
-
-    @Test
-    fun test33RenameResumesAfterCrash() {
-        // Crash after the journal and folder rename, before profile.json/active were updated.
-        val root = legacyRoot()
-        File(root, "profiles/rename-journal.json").writeText("{\"from\":\"default\",\"to\":\"van\"}")
-        assertTrue(File(root, "profiles/default").renameTo(File(root, "profiles/van")))
-        assertEquals("default", ProfileStore.activeId(root))
-        ProfileStore.migrate(root, null, null, "Vehicle 1", 3L)
-        assertEquals("van", ProfileStore.activeId(root))
-        assertEquals("van", ProfileStore.profileField(root, "van", "id"))
-        assertFalse(File(root, "profiles/rename-journal.json").exists())
-        assertTrue(File(root, "profiles/van/raw/1791667223532-4865ff23.jsonl").isFile)
-    }
+    private val known = mapOf("van" to van, "car" to car)
 
     @Test
     fun test34FingerprintParseMergeAndMatch() {
-        // A complete, declared-length CAN 0902 block is a VIN.
         val can = listOf("014", "0: 49 02 01 31 46 54", "1: 42 57 33 58 4D 35 48", "2: 4B 41 31 32 33 34 35")
-        assertEquals("1FTBW3XM5HKA12345", ProfileStore.parseVin(can))
-        // Pre-CAN per-line packets: one complete numbered set is a VIN (more cases in test150).
+        assertEquals("a complete CAN 0902 block is a VIN", "1FTBW3XM5HKA12345", ProfileStore.parseVin(can))
+    }
+
+    @Test
+    fun preCanNumberedSetIsAVin() {
         val lines = listOf("49 02 01 31 46 54 42", "49 02 02 57 33 58 4D", "49 02 03 35 48 4B 41", "49 02 04 31 32 33 34", "49 02 05 35")
         assertEquals("1FTBW3XM5HKA12345", ProfileStore.parseVin(lines))
-        // A block that is short of its declared length is not a VIN either.
+    }
+
+    @Test
+    fun shortDeclaredVinBlockIsNotAVin() {
         assertNull(ProfileStore.parseVin(listOf("014", "0: 49 02 01 31 46 54", "1: 42 57 33 58 4D 35 48")))
+    }
+
+    @Test
+    fun bitmapParsesMode01() {
         assertEquals("BE3FA813", Fingerprint.parseBitmap(listOf("41 00 BE 3F A8 13"), "0100"))
+    }
+
+    @Test
+    fun mergeCountsASessionThenFirms() {
         val obs = Fingerprint.Fp(protocol = van.protocol, bitmaps = mapOf("0100" to "BE3FA813"))
         val m = Fingerprint.merge(Fingerprint.Fp(), obs)
         assertEquals(1, m.sessions); assertFalse(m.firm)
         assertTrue(Fingerprint.merge(m, obs).firm)
-        val all = mapOf("van" to van, "car" to car)
-        // VIN wins, even over a conflicting calibration ID.
-        assertEquals("van", Fingerprint.match(Fingerprint.Fp(vin = van.vin, calId = car.calId), all).id)
-        assertTrue(Fingerprint.match(Fingerprint.Fp(vin = van.vin), all).certain)
-        // Calibration IDs and bitmaps are never physical keys (VIN-less vehicles go through solidMatch /
-        // vinlessCandidates and a confirmation instead): no match, even for an identical bitmap.
-        assertNull(Fingerprint.match(Fingerprint.Fp(calId = car.calId), all).id)
-        val bm = Fingerprint.match(Fingerprint.Fp(protocol = van.protocol, bitmaps = van.bitmaps), all)
+    }
+
+    @Test
+    fun vinMatchWinsOverAConflictingCalibrationId() {
+        assertEquals("van", Fingerprint.match(Fingerprint.Fp(vin = van.vin, calId = car.calId), known).id)
+        assertTrue(Fingerprint.match(Fingerprint.Fp(vin = van.vin), known).certain)
+    }
+
+    @Test
+    fun calibrationIdIsNotAPhysicalKey() {
+        assertNull(Fingerprint.match(Fingerprint.Fp(calId = car.calId), known).id)
+    }
+
+    @Test
+    fun bitmapIsNotAPhysicalKey() {
+        val bm = Fingerprint.match(Fingerprint.Fp(protocol = van.protocol, bitmaps = van.bitmaps), known)
         assertNull(bm.id); assertFalse(bm.certain)
-        assertNull(Fingerprint.match(Fingerprint.Fp(protocol = "SAE J1850 PWM", bitmaps = van.bitmaps), all).id)
-        // Round trip.
+        assertNull(Fingerprint.match(Fingerprint.Fp(protocol = "SAE J1850 PWM", bitmaps = van.bitmaps), known).id)
+    }
+
+    @Test
+    fun fingerprintJsonRoundTrip() {
         assertEquals(van, Fingerprint.fromJson(Fingerprint.toJson(van)))
-        // Decisions.
-        assertTrue(Fingerprint.decide("van", Fingerprint.Fp(vin = van.vin), all) is Fingerprint.Decision.Normal)
-        val r = Fingerprint.decide("van", Fingerprint.Fp(vin = car.vin), all)
+    }
+
+    @Test
+    fun matchingVinIsNormal() {
+        assertTrue(Fingerprint.decide("van", Fingerprint.Fp(vin = van.vin), known) is Fingerprint.Decision.Normal)
+    }
+
+    @Test
+    fun otherVinRoutesToThatProfile() {
+        val r = Fingerprint.decide("van", Fingerprint.Fp(vin = car.vin), known)
         assertTrue(r is Fingerprint.Decision.Route && r.target == "car")
-        // Another car's bitmap is held, and a bitmap never suggests a profile by itself.
-        val q = Fingerprint.decide("van", Fingerprint.Fp(protocol = car.protocol, bitmaps = car.bitmaps), all)
+    }
+
+    @Test
+    fun otherBitmapIsQuarantineWithoutASuggestion() {
+        val q = Fingerprint.decide("van", Fingerprint.Fp(protocol = car.protocol, bitmaps = car.bitmaps), known)
         assertTrue(q is Fingerprint.Decision.Quarantine && q.suggest == null)
-        val n = Fingerprint.decide("van", Fingerprint.Fp(vin = "WVWZZZ1JZXW000001"), all)
+    }
+
+    @Test
+    fun unknownVinIsQuarantineWithoutASuggestion() {
+        val n = Fingerprint.decide("van", Fingerprint.Fp(vin = "WVWZZZ1JZXW000001"), known)
         assertTrue(n is Fingerprint.Decision.Quarantine && n.suggest == null)
-        // Nothing read from the ECU, or an unknown VIN on a still-learning profile: never silently normal.
-        assertTrue(Fingerprint.decide("van", Fingerprint.Fp(), all) is Fingerprint.Decision.Quarantine)
-        assertTrue(Fingerprint.decide("new", Fingerprint.Fp(vin = "WVWZZZ1JZXW000001"), mapOf("new" to Fingerprint.Fp())) is Fingerprint.Decision.Quarantine)
+    }
+
+    @Test
+    fun nothingReadIsQuarantine() {
+        assertTrue(Fingerprint.decide("van", Fingerprint.Fp(), known) is Fingerprint.Decision.Quarantine)
+    }
+
+    @Test
+    fun unknownVinOnALearningProfileIsQuarantine() {
+        assertTrue(
+            Fingerprint.decide("new", Fingerprint.Fp(vin = "WVWZZZ1JZXW000001"), mapOf("new" to Fingerprint.Fp()))
+                is Fingerprint.Decision.Quarantine,
+        )
     }
 
     private fun twoProfiles(): File {

@@ -6,10 +6,9 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
-import java.nio.file.Files
 
 class IdentityChecksTest {
-    private fun tmp(): File = Files.createTempDirectory("idchecks").toFile()
+    private fun tmp(): File = TestTemp.dir("idchecks")
 
     @Test
     fun test127CheckRingKeepsLast20AndReplacesSameId() {

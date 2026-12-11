@@ -5,7 +5,6 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.nio.file.Files
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -95,7 +94,7 @@ class LowRangeTest {
         assertEquals(0.31, st.reserveMinGal!!, 1e-12)
         assertEquals(0.0, st.tank.solidGal, 0.0)
         assertNull(st.tank.firstZeroMs)
-        val dir = Files.createTempDirectory("lowrange").toFile()
+        val dir = TestTemp.dir("lowrange")
         LowRange.save(dir, st)
         val back = LowRange.load(dir)
         assertEquals(0.31, back.reserveMinGal!!, 1e-12)
