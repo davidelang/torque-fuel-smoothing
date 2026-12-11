@@ -37,12 +37,16 @@ the unit-test task when project-facts has no Unit tests line (worktree file; not
                              sha256, Play versionCode = base*10) in app/build/outputs/build_app/play.json
   select play                for deploy --play: check that stamp against HEAD (or same-build) and the file, then
                              print 'bundle <aab> <versionCode> <commit>'
-  unit-report DIR GRADLE_RC TASK...
-                             after build_app's unit-test gradle call (TASKs): read the Test tasks its init
-                             script listed in DIR (graph, ran.*), print every failing test with
-                             its message, write that to app/build/outputs/build_app/unit-tests.txt;
-                             exit 1 when a test failed, gradle failed, or no test task was in the
-                             graph
+  unit-report DIR GRADLE_RC LOG TASK...
+                             after build_app's unit-test gradle call (TASKs; its whole output is in LOG,
+                             which build_app saves as app/build/outputs/build_app/unit-tests-gradle.log):
+                             read the Test tasks its init script listed in DIR (graph, ran.*), print
+                             every failing test with its message, write that to
+                             app/build/outputs/build_app/unit-tests.txt; exit 1 when a test failed,
+                             gradle failed, or no test task was in the graph. A passing run prints one
+                             line. A failure that is not (only) a failing test (compilation, another
+                             task, Gradle stopping early) also prints LOG without its progress noise;
+                             every failure names LOG
   version-name [REV]         the versionName of REV (default HEAD): VERSION_NAME_CMD below run on
                              version-source REV; every app's gradle file runs this command too. It
                              depends only on committed content (and the annotated release tags),
@@ -540,18 +544,68 @@ def failure_text(el):
     first = first or typ or "(no message)"
     return first if len(first) <= 200 else first[:197] + "..."
 
-def unit_report(unit_dir, gradle_rc, task_names):
+# Lines of Gradle's own progress and boilerplate that say nothing about why a run failed. Everything
+# else (compiler errors, 'What went wrong', stack traces, test output) is kept, so a failure nobody
+# anticipated still shows up. The unfiltered output is always saved (the unit-tests-gradle.log).
+GRADLE_NOISE_RX = re.compile(
+    r"^(> Task \S+( UP-TO-DATE| NO-SOURCE| FROM-CACHE| SKIPPED)?"
+    r"|> Configure project .*"
+    r"|openjdk version .*|OpenJDK .*"
+    r"|Starting a Gradle Daemon.*|Daemon will be stopped.*"
+    r"|w: .*"
+    r"|\[Incubating\] .*"
+    r"|\* Try:"
+    r"|> Run with --(stacktrace|info|debug|scan).*"
+    r"|> Get more help at .*"
+    r"|Deprecated Gradle features were used .*"
+    r"|You can use '--warning-mode all' .*"
+    r"|For more on this, please refer to .*"
+    r"|\d+ actionable tasks?: .*)$")
+GRADLE_TASK_FAILED_RX = re.compile(r"^> Task (\S+) FAILED$", re.M)
+GRADLE_EXCERPT_MAX = 200
+
+def gradle_excerpt(log):
+    """The text of Gradle's saved output that explains a failure: no progress or boilerplate lines, no
+    blank-line runs, at most the last GRADLE_EXCERPT_MAX lines."""
+    try:
+        with open(log, errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError as e:
+        die("unit-report: cannot read %s: %s" % (log, e))
+    keep, blank = [], False
+    for l in lines:
+        if GRADLE_NOISE_RX.match(l):  # never '> Task :x FAILED': that line is not in the pattern
+            continue
+        if not l.strip():
+            if keep and not blank:
+                keep.append("")
+            blank = True
+            continue
+        blank = False
+        keep.append(l)
+    while keep and not keep[-1]:
+        keep.pop()
+    if len(keep) > GRADLE_EXCERPT_MAX:
+        omitted = len(keep) - GRADLE_EXCERPT_MAX
+        keep = ["... %d earlier lines left out (the whole output is in %s)" % (omitted, log)] + keep[-GRADLE_EXCERPT_MAX:]
+    return keep
+
+def unit_report(unit_dir, gradle_rc, log, task_names):
     """Report build_app's unit-test gradle call; 0 = every test task passed or was up to date."""
     import xml.etree.ElementTree as ET
     try:
         rc = int(gradle_rc)
     except ValueError:
         die("unit-report: gradle exit status '%s' is not an integer" % gradle_rc)
+    if not os.path.isfile(log):
+        die("unit-report: Gradle's saved output %s is missing" % log)
     graph = os.path.join(unit_dir, "graph")
     names = " ".join(task_names)
     if not os.path.isfile(graph):
-        die("Gradle stopped before its task graph was ready (exit %d, see its output above); no unit "
-            "test ran (Unit tests: %s)" % (rc, names))
+        for l in gradle_excerpt(log):
+            print(l)
+        die("Gradle stopped before its task graph was ready (exit %d, its output is above and in %s); no unit "
+            "test ran (Unit tests: %s)" % (rc, log, names))
     tasks_in_graph = []
     with open(graph) as f:
         for line in f:
@@ -560,10 +614,10 @@ def unit_report(unit_dir, gradle_rc, task_names):
                 die("unit-report: malformed line in %s: %r" % (graph, line))
             tasks_in_graph.append(parts)
     if not tasks_in_graph:
-        die("the unit-test tasks (%s) include no test task; fix '- **Unit tests:**' in %s" % (names, FACTS))
+        die("the unit-test tasks (%s) include no test task; fix '- **Unit tests:**' in %s (Gradle output: %s)" % (names, FACTS, log))
     ran = set(os.listdir(unit_dir)) - {"graph"}
     total = skipped = 0
-    failed, ran_tasks, fresh, reports = [], [], [], []
+    failed, ran_tasks, fresh, reports, failed_test_tasks = [], [], [], [], set()
     for path, xml_dir, html_dir in tasks_in_graph:
         if "ran." + path.replace(":", "_") not in ran:
             fresh.append(path)
@@ -588,15 +642,26 @@ def unit_report(unit_dir, gradle_rc, task_names):
                         break
         if task_failed:
             reports.append(rel(os.path.join(html_dir, "index.html")))
+            failed_test_tasks.add(path)
+    # Tasks Gradle says failed that are not a test task with a failing test (a compile task, a test
+    # task that crashed without writing a failing test, ...): Gradle's own words are the only detail.
+    with open(log, errors="replace") as f:
+        other_failed = [t for t in GRADLE_TASK_FAILED_RX.findall(f.read()) if t not in failed_test_tasks]
     out = []
+    show_gradle = False
     if failed:
         out.append("UNIT TESTS FAILED: %d of %d tests in %s. Nothing was packaged." % (len(failed), total, ", ".join(ran_tasks)))
         out += ["  " + f for f in failed]
         out += ["Report: " + r for r in reports]
+        if other_failed:
+            show_gradle = True
+            out.append("ALSO FAILED (not a failing test; Gradle's output is above): " + ", ".join(other_failed))
     elif rc != 0 and ran_tasks:
+        show_gradle = True
         out.append("ERROR: Gradle failed (exit %d); the test tasks that ran (%s) have no failing test. See the "
                    "Gradle output above (compilation or another task). Nothing was packaged." % (rc, ", ".join(ran_tasks)))
     elif rc != 0:
+        show_gradle = True
         out.append("ERROR: Gradle failed (exit %d) before any unit test ran (compilation or another task; see the "
                    "Gradle output above). Nothing was packaged." % rc)
     else:
@@ -606,10 +671,16 @@ def unit_report(unit_dir, gradle_rc, task_names):
         if fresh:
             parts.append("up to date (passed before, inputs unchanged): " + ", ".join(fresh))
         out.append("Unit tests passed: " + "; ".join(parts) + ".")
+    if failed or rc != 0:
+        out.append("Gradle output (all of it): " + log)
     text = "\n".join(out) + "\n"
     os.makedirs(STAMP_DIR, exist_ok=True)
     with open(os.path.join(STAMP_DIR, "unit-tests.txt"), "w") as f:
         f.write(text)
+    if show_gradle:
+        for l in gradle_excerpt(log):
+            print(l)
+        print()
     sys.stdout.write(text)
     return 1 if failed or rc != 0 else 0
 
@@ -945,8 +1016,8 @@ def main(argv):
         print(" ".join(ts))
         print(why)
         return 0
-    if len(argv) >= 4 and argv[0] == "unit-report":
-        return unit_report(argv[1], argv[2], argv[3:])
+    if len(argv) >= 5 and argv[0] == "unit-report":
+        return unit_report(argv[1], argv[2], argv[3], argv[4:])
     if argv[:1] == ["tasks"] and argv[1:2] == ["unit"]:
         building = argv[2:]
         for b in building:

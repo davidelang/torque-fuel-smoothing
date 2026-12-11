@@ -115,10 +115,15 @@
 #        else the standard debug type; or 'test' when there is no Android plugin). The run
 #        prints the task and why. Gradle's
 #        up-to-date check skips unchanged tests; a no-build commit (step 3) skips Gradle
-#        entirely, including tests. Any failure lists every failing test with its message
-#        (also in app/build/outputs/build_app/unit-tests.txt) and stops: no APK, no bundle, no
-#        deploy record, builds tag unchanged. A bump commit and the commit phase's commit stay;
-#        a release tag is deleted.
+#        entirely, including tests. Gradle's output goes to
+#        app/build/outputs/build_app/unit-tests-gradle.log and is not shown while all is well: a
+#        passing run prints the task line, its reason and one 'Unit tests passed: ...' line. Any
+#        failure lists every failing test with its message (also in
+#        app/build/outputs/build_app/unit-tests.txt), names the log, and stops: no APK, no bundle, no
+#        deploy record, builds tag unchanged. A failure that is not a failing test (compilation,
+#        another task, Gradle stopping early) also prints Gradle's output from the log, without
+#        its progress lines. A bump commit and the commit phase's commit stay; a release tag is
+#        deleted.
 #     8. Builds in sequence: standard, test, play. The first failure stops everything. They
 #        use the same Gradle daemon as the unit tests (when those ran), so nothing is compiled twice.
 #     9. Play only, F-Droid recipe (fdroid/*.yml tracked; none: skipped): after every selected
@@ -1787,23 +1792,28 @@ publish_deliverables() {
 # reuse what this call compiled. Any failure exits 1 before any packaging.
 run_unit_tests() {
   local ret unit_dir="$BUILD_APP_TMP/unit-tests"
+  local log_dir=app/build/outputs/build_app
+  local log="$log_dir/unit-tests-gradle.log"
   echo "=== unit tests: ${UNIT_TASKS[*]} (before any packaging) ==="
   echo "  Why: $UNIT_WHY"
-  rm -f app/build/outputs/build_app/unit-tests.txt || exit 1
+  rm -f "$log_dir/unit-tests.txt" "$log" || exit 1
   mkdir "$unit_dir" || exit 1
+  (umask "$BUILD_UMASK"; mkdir -p "$log_dir") || exit 1
+  # Gradle's whole output goes to $log (generated output under app/build, never committed). It is
+  # shown only when something is wrong: unit-report prints the failing tests, or Gradle's own
+  # explanation when the failure is not a test (compilation, another task, Gradle stopping).
   (umask "$BUILD_UMASK"; export BUILD_APP_UNIT_DIR="$unit_dir"
    "${GRADLE_BASE[@]}" --init-script "$GRADLE_USER_HOME/unit-tests.init.gradle" --continue \
-     "${GRADLE_ARGS[@]}" "${UNIT_TASKS[@]}")
+     "${GRADLE_ARGS[@]}" "${UNIT_TASKS[@]}" >"$log" 2>&1)
   ret=$?
   ve_reset_gradle_daemon_dir || exit 1
-  (umask "$BUILD_UMASK"; "$_BA_INFO" unit-report "$unit_dir" "$ret" "${UNIT_TASKS[@]}")
+  (umask "$BUILD_UMASK"; "$_BA_INFO" unit-report "$unit_dir" "$ret" "$log" "${UNIT_TASKS[@]}")
   ret=$?
   repair_build_perms
   if [ "$ret" -ne 0 ]; then
     echo "Build failed (unit tests)."
     exit 1
   fi
-  echo "=== unit tests OK ==="
 }
 
 # APK build: $1 = standard|test; remaining args = gradle tasks. Previous outputs of that build's
