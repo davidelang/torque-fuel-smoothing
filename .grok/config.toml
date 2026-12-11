@@ -44,6 +44,8 @@ rules = [
   { action = "allow", tool = "bash", pattern = "./build-skip last-input*" },
   { action = "allow", tool = "bash", pattern = "./orch/plans-scope*" },
   { action = "allow", tool = "bash", pattern = "./orch/todo-open*" },
+  { action = "allow", tool = "bash", pattern = "./orch/planner-send*" },
+  { action = "allow", tool = "bash", pattern = "./orch/channel-watch*" },
   { action = "allow", tool = "bash", pattern = "./orch/englog-recent*" },
   { action = "allow", tool = "bash", pattern = "./channel-*" },
   { action = "allow", tool = "bash", pattern = "./third_party/fetch-deps*" },

@@ -85,6 +85,31 @@ if [[ "$prog" == grok ]]; then
   fi
 fi
 
+if [[ "$prog" == grok ]]; then
+  # grok 2.0.13 reads [skills] disabled only from user config (${GROK_HOME:-~/.grok}/config.toml);
+  # the tree's .grok/config.toml list is ignored there, trusted or not. orch/agent-user-config
+  # copies it; say so, in one line, when this user's copy is missing or differs.
+  ucfg="${gh:-${GROK_HOME:-$HOME/.grok}}/config.toml"
+  if ! skills_note=$(python3 - "$wt/.grok/config.toml" "$ucfg" <<'PY'
+import sys, tomllib
+def lst(p):
+    try:
+        with open(p, "rb") as f:
+            return sorted(tomllib.load(f).get("skills", {}).get("disabled", []))
+    except FileNotFoundError:
+        return None
+want, have = lst(sys.argv[1]), lst(sys.argv[2])
+if want and want != have:
+    print("missing" if not have else "differs")
+PY
+  ); then
+    skills_note="unreadable"
+  fi
+  if [[ -n "$skills_note" ]]; then
+    echo "$DC_PROG: $run_user's grok config $ucfg: [skills] disabled $skills_note from .grok/config.toml, so disabled skills load; David runs, as $run_user: ./orch/agent-user-config --role $role" >&2
+  fi
+fi
+
 if [[ "$prog" == agy ]]; then
   # agy models carry the effort in their name ("Gemini 3.8 Flash (Low)") and agy refuses
   # --effort beside --model, so: with --model, no --effort; without, the role's

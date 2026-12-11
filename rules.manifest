@@ -68,6 +68,9 @@ shared orch/reset-to-builds.sh
 shared orch/prepare-pr-rewrite
 shared orch/plans-scope
 shared orch/todo-open
+shared orch/planner-send
+shared orch/channel-watch
+shared orch/orphan-check
 shared orch/englog-recent
 shared orch/install-merge-drivers.sh
 shared orch/json-pretty-filter

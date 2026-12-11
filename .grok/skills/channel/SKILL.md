@@ -28,7 +28,7 @@ If the command does not run, prints an error, or its first line is not `how to a
 
 ## Watching
 
-Start `channel-arm` (the header's first step) with the monitor tool, `persistent: true`. It keeps running after each `FILE` line (each one wakes you), so the header's restart after a FILE does not apply: do not start it again, and do not wait on it.
+Start the header's first step with the monitor tool, `persistent: true`, but run it as `./orch/channel-watch <the same channel-arm arguments>` in place of `third_party/agent-coordination-tickets/artifact/channel-arm`, with pattern `^FILE .*`. It keeps running after each `FILE` line (each one wakes you), so the header's restart after a FILE does not apply: do not start it again, and do not wait on it. Each wake's matched text is `FILE <path> :: <the message's header and body>`: act on that text. Read the file only when the text ends `...[cut]` or says `(unreadable)`.
 
 ## Sending and pinging
 

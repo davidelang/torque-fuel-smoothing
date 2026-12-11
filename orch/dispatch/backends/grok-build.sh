@@ -2,6 +2,10 @@
 # Backend: Grok Build headless. Flags checked against grok 2.0.7 --help
 # (unified-alpha); run live with grok 1.0.92. --no-plan: plans stay in the
 # sandbox, so the agent may not enter native plan mode.
+# --always-approve without --permission-mode auto: in grok 2.0.13 auto overrides
+# --always-approve, and with the bash deny rules in .grok/config.toml a headless
+# auto session refuses a command it cannot check against them (one with $(...),
+# a heredoc or control flow) and ends cancelled with no STATUS line (2026-12-11).
 # In:  B_PROMPT_FILE B_RULES_FILE B_WORKTREE B_MODEL B_EFFORT B_MAX_TURNS
 #      B_ACCESS B_AGENT_BIN B_JOB_DIR B_ROLE
 # Out: BACKEND_ARGV
@@ -16,7 +20,6 @@ backend_argv() {
     --output-format json
     --cwd "$B_WORKTREE"
     --always-approve
-    --permission-mode auto
     --no-subagents
     --no-alt-screen
     --no-plan

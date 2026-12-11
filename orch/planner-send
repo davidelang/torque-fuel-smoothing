@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# planner-send: send a plan over the channel after the pre-send checks, and record the send
+# in the planner state file.
+#   orch/planner-send [-s|--state FILE] [-t|--topic NAME] [PLAN [PLAN...] | all] [-- <channel-send arguments>]
+#   Several PLANs: send the first, queue the rest as approved, in that order. `all`: send the
+#   first plan not yet sent (filename order) and queue every other one not yet sent or queued.
+#   The queue lines are written only after the send succeeds.
+#   orch/planner-send [-s FILE] [-t NAME] --queue PLAN...   record David's approvals, in order
+#   orch/planner-send [-s FILE] [-t NAME] --list            the queue, each line sent or queued
+# --queue appends `- <UTC> approved <PLAN>` under `## Approved queue` and sends nothing. Sends
+# stay serial: one plan per run; queued lines are never edited or removed (sent is read from
+# `## Sends`).
+# PLAN: a path, or a basename or unique prefix of a plan in <sandbox_dir>/plans/. Omitted: the
+# first queued plan not yet sent; with no queue, the one plan there not yet sent; none or
+# several is an error that lists them (it never guesses). Default channel-send arguments: planner coder IMPLEMENT
+# --field PLAN=<plan> --field "FROM-STEP=the beginning". Checks before anything is sent: PLAN is
+# a file; the tree is clean (untracked files included); the arguments name PLAN. On exit 0 it
+# appends `- <UTC> sent <PLAN> HEAD <12-hex> tree clean: <channel-send's last line>` under
+# `## Sends` in the state file (default <sandbox_dir>/planner-state/<topic>.md, topic default
+# the branch, / as -), adding that section at the end when missing; nothing else changes.
+# Exit: channel-send's status when it fails; 2 for a usage or check failure (nothing sent).
+# Safe for David to run directly in grok's shell mode: !./orch/planner-send [PLAN]
+set -uo pipefail
+prog=planner-send
+usage() { echo "usage: $prog [-s FILE] [-t NAME] [PLAN [PLAN...] | all | --queue PLAN... | --list] [-- <channel-send arguments>]" >&2; exit 2; }
+state=""; topic=""; mode=send
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -s|--state) [[ $# -ge 2 ]] || usage; state="$2"; shift 2 ;;
+    -t|--topic) [[ $# -ge 2 ]] || usage; topic="$2"; shift 2 ;;
+    --queue) mode=queue; shift ;;
+    --list) mode=list; shift ;;
+    -h|--help) echo "usage: $prog [-s FILE] [-t NAME] [PLAN [PLAN...] | all | --queue PLAN... | --list] [-- <channel-send arguments>]"; sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; echo "Details: the comment at the top of orch/planner-send."; exit 0 ;;
+    --) break ;;
+    -*) echo "usage: $prog [-s FILE] [-t NAME] [PLAN [PLAN...] | all | --queue PLAN... | --list] [-- <channel-send arguments>]" >&2; echo "$prog: unknown option $1" >&2; exit 2 ;;
+    *) break ;;
+  esac
+done
+plan=""; plans_in=()
+if [[ $mode != send ]]; then
+  [[ $mode == list && $# -eq 0 || $mode == queue && $# -ge 1 ]] || usage
+else
+  plans_in=()
+  while [[ $# -ge 1 && "$1" != -- ]]; do plans_in+=("$1"); shift; done
+fi
+if [[ $mode == send && $# -ge 1 ]]; then
+  [[ "$1" == -- ]] || usage
+  shift
+  [[ $# -ge 1 ]] || usage
+fi
+send="${CHANNEL_SEND:-third_party/agent-coordination-tickets/artifact/channel-send}"
+die() { echo "$prog: nothing sent: $*" >&2; exit 2; }
+
+sb="$(sed -n 's/^sandbox_dir=//p' project.config | tr -d '\r' | tail -1)"
+[[ -n "$sb" && "$sb" != *@@* ]] || die "project.config sandbox_dir has no value"
+if [[ -z "$state" ]]; then
+  if [[ -z "$topic" ]]; then
+    topic="$(git rev-parse --abbrev-ref HEAD)" || die "no branch"
+    topic="${topic//\//-}"
+  fi
+  state="$sb/planner-state/$topic.md"
+fi
+shopt -s nullglob
+# section_lines NAME: the bullet lines under `## NAME` in the state file
+section_lines() { [[ -f "$state" ]] || return 0; awk -v h="## $1" '$0 == h { on = 1; next } /^#{1,2} / { on = 0 } on && /^- /' "$state"; }
+# is_sent PATH: a `## Sends` line names PATH's basename
+is_sent() { section_lines Sends | grep -q -F " sent " && section_lines Sends | awk -v b="${1##*/}" '{ for (i = 1; i < NF; i++) if ($i == "sent") { n = split($(i + 1), a, "/"); if (a[n] == b) found = 1 } } END { exit !found }'; }
+# resolve PLAN: print the plan file PLAN names, or die listing the candidates
+resolve() {
+  local want="$1" f b c=()
+  if [[ -f "$want" ]]; then printf '%s\n' "$want"; return; fi
+  for f in "$sb"/plans/*.md; do
+    b="${f##*/}"
+    if [[ "$b" == "$want" || "$b" == "$want.md" ]]; then c=("$f"); break; fi
+    [[ "$b" == "$want"* ]] && c+=("$f")
+  done
+  [[ ${#c[@]} -eq 1 ]] || die "plan $want matches ${#c[@]} plans in $sb/plans; name one:$(printf '\n  %s' "${c[@]}")"
+  printf '%s\n' "${c[0]}"
+}
+# add_line SECTION ENTRY: append ENTRY at the end of `## SECTION` (added at the end when missing)
+add_line() {
+  local tmp="$state.$prog.$$"
+  mkdir -p "$(dirname "$state")" || return 1
+  if [[ -f "$state" ]]; then
+    awk -v h="## $1" -v entry="$2" '
+      $0 == h { insec = 1; found = 1; print; next }
+      insec && /^#{1,2} / { print entry; insec = 0 }
+      { print }
+      END { if (insec) print entry; if (!found) { print ""; print h; print entry } }' "$state" >"$tmp" || return 1
+  else
+    printf '# Planner state\n\n%s\n%s\n' "## $1" "$2" >"$tmp" || return 1
+  fi
+  mv -f -- "$tmp" "$state"
+}
+queued() { section_lines "Approved queue" | awk '{ for (i = 1; i < NF; i++) if ($i == "approved") print $(i + 1) }'; }
+
+if [[ $mode == queue ]]; then
+  plans=()
+  for a in "$@"; do r="$(resolve "$a")" || exit 2; plans+=("$r"); done
+  for r in "${plans[@]}"; do
+    add_line "Approved queue" "- $(date -u +%Y-%m-%dT%H:%M:%SZ) approved $r" || { echo "$prog: could not update $state" >&2; exit 1; }
+    echo "$prog: queued $r in $state"
+  done
+  exit 0
+fi
+if [[ $mode == list ]]; then
+  while IFS= read -r q; do
+    [[ -n "$q" ]] || continue
+    if is_sent "$q"; then echo "sent    $q"; else echo "queued  $q"; fi
+  done < <(queued)
+  exit 0
+fi
+later=()
+if [[ ${#plans_in[@]} -eq 1 && "${plans_in[0]}" == all ]]; then
+  mapfile -t qs < <(queued)
+  for f in "$sb"/plans/*.md; do
+    is_sent "$f" && continue
+    if [[ -z "$plan" ]]; then plan="$f"; continue; fi
+    inq=0; for q in "${qs[@]}"; do [[ "${q##*/}" == "${f##*/}" ]] && inq=1; done
+    [[ $inq == 1 ]] || later+=("$f")
+  done
+  [[ -n "$plan" ]] || die "all: every plan in $sb/plans is recorded as sent in $state"
+elif [[ ${#plans_in[@]} -ge 1 ]]; then
+  plan="$(resolve "${plans_in[0]}")" || exit 2
+  for a in "${plans_in[@]:1}"; do r="$(resolve "$a")" || exit 2; later+=("$r"); done
+elif [[ -z "$plan" ]]; then
+  cands=()
+  mapfile -t qs < <(queued)
+  if [[ ${#qs[@]} -gt 0 ]]; then
+    for q in "${qs[@]}"; do is_sent "$q" || { cands=("$q"); break; }; done
+    [[ ${#cands[@]} -eq 1 ]] || die "every queued plan in $state is sent; name a plan or queue one (--queue PLAN)"
+  else
+    for f in "$sb"/plans/*.md; do is_sent "$f" || cands+=("$f"); done
+    [[ ${#cands[@]} -eq 1 ]] || die "no PLAN given and ${#cands[@]} plans in $sb/plans are not recorded as sent in $state; name one:$(printf '\n  %s' "${cands[@]}")"
+  fi
+  plan="${cands[0]}"
+fi
+[[ -f "$plan" ]] || die "plan $plan is not a file"
+[[ $# -ge 1 ]] || set -- planner coder IMPLEMENT --field "PLAN=$plan" --field "FROM-STEP=the beginning"
+named=0
+for a in "$@"; do [[ "$a" == *"$plan"* || "$a" == *"${plan##*/}"* ]] && named=1; done
+[[ $named == 1 ]] || die "the channel-send arguments do not name $plan"
+dirty="$(git status --porcelain)" || die "git status failed"
+[[ -z "$dirty" ]] || die "tree not clean: $(tr '\n' ' ' <<<"$dirty")"
+head="$(git rev-parse --short=12 HEAD)" || die "no HEAD"
+[[ -x "$send" ]] || die "missing $send"
+
+out="$("$send" "$@" 2>&1)"; rc=$?
+[[ -n "$out" ]] && printf '%s\n' "$out"
+if [[ $rc -ne 0 ]]; then
+  echo "$prog: channel-send exit $rc; state file not changed" >&2
+  exit "$rc"
+fi
+last="$(printf '%s\n' "$out" | sed '/^[[:space:]]*$/d' | tail -1)"
+entry="- $(date -u +%Y-%m-%dT%H:%M:%SZ) sent $plan HEAD $head tree clean: ${last:-exit 0}"
+add_line Sends "$entry" || { echo "$prog: SENT, but could not update $state; record it by hand: $entry" >&2; exit 1; }
+echo "$prog: recorded in $state: $entry"
+for r in "${later[@]}"; do
+  add_line "Approved queue" "- $(date -u +%Y-%m-%dT%H:%M:%SZ) approved $r" || { echo "$prog: SENT, but could not queue $r in $state" >&2; exit 1; }
+  echo "$prog: queued $r"
+done
+n=0; while IFS= read -r q; do [[ -n "$q" ]] && ! is_sent "$q" && n=$((n + 1)); done < <(queued)
+[[ $n -eq 0 ]] || echo "$prog: $n approved plan(s) still queued; send the next only after this one lands, checked against the landed code"

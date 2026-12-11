@@ -121,6 +121,20 @@ last_status() {
                  printf "%s\t%s\n", toupper(w), r }'
 }
 
+# headless_refusal DIR: 0 and the line when DIR/agent.err has grok's headless permission refusal
+# ("permission required: ... was not run, as a headless run cannot ask for approval"), trimmed to
+# 300 characters; 1 when there is none.
+headless_refusal() {
+  local f="$1/agent.err" line rc=0
+  [[ -f "$f" ]] || return 1
+  line=$(grep -i -m 1 -E 'permission required:.*cannot ask for approval' "$f") || rc=$?
+  case "$rc" in
+    0) line="${line#"${line%%[![:space:]]*}"}"; printf '%s\n' "${line:0:300}" ;;
+    1) return 1 ;;
+    *) die "grep of $f failed (status $rc; its message is above)" ;;
+  esac
+}
+
 # tool_refusal DIR: the first line of DIR/agent.err where the agent's tool refused an action
 # (a permission prompt a headless run cannot answer, or an auto-review block), trimmed to 300
 # characters; nothing when there is none.
@@ -142,9 +156,21 @@ with_refusal() {
 }
 
 # ------------------------------------------------------------- prompts
-# say_prompt OUT TEXT: the session's prompt file, "Read the rules." then the job in one line.
-# The prompt is only the job; the role card (--rules) holds the contract.
-say_prompt() { printf 'Read the rules. %s\n' "$2" >"$1"; }
+# say_prompt OUT TEXT [ROLE]: the session's prompt file: the files and AGENTS.md sections ROLE
+# (default executor) reads, then the job, in one line. The role card (--rules) holds the
+# contract and is already in the session; AGENTS.md is not, so the sections a headless role
+# needs are named (executor: who writes, tool problems, commits, retry, tests, audit, scratch,
+# processes; reviewer and tester: who writes, tool problems, merge notes, tests). Approval,
+# Leftovers, Plans, Facts and Channel are planner, David or dispatcher business, or already in
+# the role card or the prompt.
+say_prompt() {
+  local read
+  case "${3:-executor}" in
+    reviewer|tester) read="Your role card is loaded. Read the plan, and in AGENTS.md only the sections Who writes, Tool and permission problems, Merge and Tests." ;;
+    *) read="Your role card is loaded. Read the plan and standard-plan-compliance-block.md, and in AGENTS.md only the sections Who writes, Tool and permission problems, Commits, tags, deploy, Retry, Tests, Audit, Scratch and Processes." ;;
+  esac
+  printf '%s %s\n' "$read" "$2" >"$1"
+}
 
 # ------------------------------------------------------------------- git
 # git_head: the HEAD commit, or 'none' for a repository with no commit yet. With -q, rev-parse exits 1 and

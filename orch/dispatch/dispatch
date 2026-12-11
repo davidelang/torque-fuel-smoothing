@@ -278,9 +278,10 @@ run_review() {
   mkdir -p "$dir"
   V_FILE="$dir/verdict.txt"; V_STATUS=ERROR; V_REASON=""
   case "$role" in
-    tester) say_prompt "$dir/prompt.txt" "Test $range against $plan." ;;
-    *) say_prompt "$dir/prompt.txt" "Review $range against $plan."
-       build_result "$dir" >>"$dir/prompt.txt" ;;
+    tester) say_prompt "$dir/prompt.txt" "Test $range against $plan." tester ;;
+    *) say_prompt "$dir/prompt.txt" "Review $range against $plan." reviewer
+       build_result "$dir" >>"$dir/prompt.txt"
+       review_context "$range" "$dir" >>"$dir/prompt.txt" ;;
   esac
   h0=$(git_head); d0=$(git_dirty)
   run_agent "$role" "$name" "$dir" "$dir/prompt.txt"
@@ -322,6 +323,29 @@ build_result() {
   if [[ -n "$b" ]]; then printf 'Build line (its tests are the ones that ran): %s\n' "${b:0:300}"; fi
 }
 
+# review_context RANGE DIR: the lines a review prompt gets about the range, so the reviewer does not
+# look them up: the sandbox path (where the verdict file goes), git's diff summary line and the
+# changed files with their status (at most 80; the rest counted). Nothing for a range git cannot
+# read (the reviewer then reports the range itself).
+review_context() {
+  local range="$1" err="$2/review-context.err" sb="" stat files n
+  if [[ -f "$WORKTREE/project.config" ]]; then
+    sb=$(sed -n 's/^sandbox_dir=//p' "$WORKTREE/project.config" | tr -d '\r' | tail -n 1)
+  fi
+  if [[ -n "$sb" && "$sb" != *@@* ]]; then
+    [[ "$sb" == /* ]] || sb="$WORKTREE/$sb"
+    printf 'Sandbox (write the verdict file here): %s\n' "$sb"
+  fi
+  [[ "$range" == *..* ]] || return 0
+  stat=$(git -C "$WORKTREE" diff --shortstat "$range" 2>>"$err") || return 0
+  files=$(git -C "$WORKTREE" diff --name-status "$range" 2>>"$err") || return 0
+  printf 'Diff stat %s:%s\n' "$range" "${stat:- no changes}"
+  [[ -n "$files" ]] || return 0
+  n=$(wc -l <<<"$files")
+  printf 'Changed files (git diff --name-status %s):\n%s\n' "$range" "$(head -n 80 <<<"$files")"
+  if (( n > 80 )); then printf '... and %s more\n' "$((n - 80))"; fi
+}
+
 # facts_lines: the build, commit and test lines of the worktree's project-facts.md (nothing when absent)
 facts_lines() {
   local f="$WORKTREE/project-facts.md"
@@ -347,7 +371,7 @@ last_job_line() {
 }
 
 # job_start PLAN KIND JOB PROMPT -> S_KIND ok|failure|blocked, S_REASON. Without a model: the leftover
-# check (not for a redo), orch/exec-preflight, the engineering-log start line (not for a redo or a
+# check (not for a redo), orch/orphan-check (a build already running here blocks), orch/exec-preflight, the engineering-log start line (not for a redo or a
 # 'Pin bump:' plan); then 'PREFLIGHT OK' and the facts summary are appended to PROMPT.
 job_start() {
   local plan="$1" kind="$2" job="$3" prompt="$4" left keep pre rc=0 pin entry
@@ -366,6 +390,13 @@ job_start() {
     fi
   fi
   [[ $DRY == 1 ]] && { printf 'PREFLIGHT dry run (nothing run)\n' >>"$prompt"; return 0; }
+  if [[ -x "$WORKTREE/orch/orphan-check" ]]; then
+    local orphans
+    if ! orphans=$(cd -- "$WORKTREE" && ./orch/orphan-check </dev/null 2>"$job/orphan-check.err"); then
+      S_KIND=blocked; S_REASON="${orphans:-orphan check failed: $(head -n 1 "$job/orphan-check.err")}"
+      S_REASON="$(head -n 1 <<<"$S_REASON"); job not started; David decides whether to kill it"; return 0
+    fi
+  fi
   [[ -x "$WORKTREE/orch/exec-preflight" ]] || { S_KIND=blocked; S_REASON="PREFLIGHT not run: $WORKTREE/orch/exec-preflight is missing or not executable"; return 0; }
   pre=$(cd -- "$WORKTREE" && ./orch/exec-preflight "$plan" </dev/null 2>"$job/preflight.err") || rc=$?
   printf '%s\n' "$pre" >"$job/preflight.out"
@@ -411,9 +442,15 @@ run_done_check() {
 # (DIR: the session's log dir; orch/done-check's stdout and stderr are kept there. KIND: original|redo|fix,
 # what the session was.) Every session must add a commit.
 check_done() {
-  local start="$1" base="$2" dir="$3" kind="$4" st word rest head
+  local start="$1" base="$2" dir="$3" kind="$4" st word rest head refusal
   if [[ $A_RC -eq 124 ]]; then D_KIND=failure; D_REASON="agent timed out"; return; fi
   if ! st=$(last_status "$A_TEXT"); then
+    # A headless permission refusal ends the grok session cancelled, exit 0, with no STATUS line:
+    # a tool problem outside the code, so BLOCKED (to David or the orchestration rules bot), not
+    # a not-done FAILURE for the planner.
+    if refusal=$(headless_refusal "$dir"); then
+      D_KIND=blocked; D_REASON="tool: no STATUS line (agent rc=$A_RC); headless permission refusal: $refusal"; return
+    fi
     D_KIND=failure; D_REASON="no STATUS line (agent rc=$A_RC); treated as not done"; return
   fi
   word="${st%%$'\t'*}"; rest="${st#*$'\t'}"

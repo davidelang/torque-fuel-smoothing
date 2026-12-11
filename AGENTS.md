@@ -62,7 +62,7 @@ This is the law for every agent and tool. Your role card comes from the launcher
 - Sandbox `plans/<kebab>-YYYYMMDD-HHMM-plan.md`, with Aim, Critical Files (a map of where to start), Phases (order of work), and Acceptance.
 - A coder makes all of a plan's changes, then commits and builds once, at the end. Each plan is one build and one review.
 - After a design or review that names several changes, write every plan for that work in the same session, before sending any of them. A plan written after the context is compacted has lost part of the design.
-- Send one plan at a time. Before sending it, re-read the current tree and anything David has said since it was written. Revise it when landed code or those instructions change what it should say.
+- Send one plan at a time (`./orch/planner-send`). Before sending it, check what landed since it was written and anything David has said since. Revise it when landed code or those instructions change what it should say. With nothing landed and nothing new since, send it without re-reading its files.
 - Pending work goes into as few plans as possible, and one plan takes work up to 10 good Acceptance lines. Uncertainty, a possible failed review, different features, or files that don't overlap are not reasons for a separate plan. A doc or spec change goes in the same plan as the code that depends on it, as its first phase, unless it alone exceeds 10 lines. Whenever the planner writes more than one plan for one piece of work, it tells David why the work could not be one plan. A planner memory note does not override this rule. A coder that fails does not recommend splitting.
 - A plan has at most 10 Acceptance lines, counting real requirements only. Boilerplate and lines that only name tests or commands do not count, and a test copied from an older requirement is not an Acceptance line. A plan names the specific tests it changes, and never requires a whole suite written for an older requirement to pass.
 - A plan names the doc sections or line ranges the coder needs to read. The coder reads each file once, in the parts it needs.
@@ -77,7 +77,7 @@ This is the law for every agent and tool. Your role card comes from the launcher
 
 ## Processes
 - A build, test, or other job already running for this checkout that this session did not start (parent PID 1 or not under your shell: left by a closed terminal or an earlier session) cannot be watched: its output and exit status are lost. Do not wait on, poll, or attach to it. An idle Gradle daemon is not a job.
-- Report its PID, command, run time, and why it looks orphaned (`ps -o pid,ppid,etime,args`), and ask David whether to kill it and restart. Kill nothing you did not start without his yes. With no David at the prompt (executor child, headless): end `STATUS: BLOCKED orphaned process <PID> <command>`.
+- The dispatcher (before it starts a job) and `build_app` (before it commits) check for one with `orch/orphan-check` and stop with `orphaned process <PID> <name> ...` when they find one; they say nothing when there is none. Do not list processes yourself. At the prompt, ask David whether to kill it and restart; kill nothing you did not start without his yes. With no David at the prompt (executor child, headless): end `STATUS: BLOCKED orphaned process <PID> <name>` with the line they printed.
 
 ## Facts
 - `project-facts.md` is a trigger index: before touching or doing X, read Y. Follow its triggers.

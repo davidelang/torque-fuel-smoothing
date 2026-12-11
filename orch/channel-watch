@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# channel-watch: run the channel's channel-arm watch and put each message's content on its
+# FILE line, so a monitor wake shows the message without another read.
+#   orch/channel-watch <channel-arm arguments, e.g. planner>
+# Every line of channel-arm passes through unchanged, except a `FILE <path>` line, which
+# becomes one line: `FILE <path> :: <header and body, newlines as " | ", at most
+# CHANNEL_WATCH_MAX (default 1500) characters>`, ending ` ...[cut]` when shortened.
+# The watch stays armed: channel-arm keeps running and this only rewrites its output.
+# Mechanism stays in agent-coordination-tickets; this wrapper only formats.
+set -uo pipefail
+root="$(cd "$(dirname "$0")/.." && pwd)"
+arm="${CHANNEL_ARM:-$root/third_party/agent-coordination-tickets/artifact/channel-arm}"
+max="${CHANNEL_WATCH_MAX:-1500}"
+[[ $# -ge 1 ]] || { echo "usage: orch/channel-watch <channel-arm arguments>" >&2; exit 2; }
+[[ -x "$arm" ]] || { echo "channel-watch: missing $arm" >&2; exit 2; }
+[[ "$max" =~ ^[0-9]+$ ]] || { echo "channel-watch: CHANNEL_WATCH_MAX must be digits" >&2; exit 2; }
+
+summary() {
+  local f="$1" text
+  [[ -f "$f" && -r "$f" ]] || { printf '(unreadable)'; return; }
+  text="$(tr -d '\r' <"$f" | sed -e 's/[[:space:]]*$//' -e '/^$/d' | awk 'NR > 1 { printf " | " } { printf "%s", $0 }')"
+  if (( ${#text} > max )); then printf '%s ...[cut]' "${text:0:max}"; else printf '%s' "$text"; fi
+}
+
+"$arm" "$@" | while IFS= read -r line; do
+  if [[ "$line" =~ ^FILE[[:space:]]+(.+)$ ]]; then
+    path="${BASH_REMATCH[1]}"
+    printf 'FILE %s :: %s\n' "$path" "$(summary "$path")"
+  else
+    printf '%s\n' "$line"
+  fi
+done
+exit "${PIPESTATUS[0]}"

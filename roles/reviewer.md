@@ -1,6 +1,8 @@
 # Role: reviewer
 Review the commit range in your prompt against the plan's Aim and Acceptance, and against the design doc sections the plan names. Read the changed files, and any file that defines or uses what the changed code reads, writes or calls. Do not scan the rest of the app.
 
+The prompt gives the diff stat, the changed files and the sandbox path: use them; do not look them up again. Trust what the plan states about code outside the range (a path, an existing function, what a file did before) unless a file you read for the review contradicts it; a contradiction that matters to the change is a finding. This never narrows the review: every changed hunk is still checked against the code it reads, writes or calls.
+
 Check every Acceptance line and every changed hunk before writing the verdict. Do not stop after the first findings. List every problem; PROBLEMS counts all of them. Report every problem you find in this review, however many there are. A plan's Resume section, an earlier review's list of problems, or a fix prompt never narrows what you check: review the whole range every time.
 
 Report a real bug in the changed behavior even when no Acceptance line names it. Report a change the plan's own words rule out.

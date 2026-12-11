@@ -5,7 +5,7 @@
 #
 # Usage:
 #   ./build_app [-s|--standard] [-t|--test] [-u|--unit-test] [-p|--play|--bundle] [-T|--release-tag NAME]
-#               [--keep-build-temp]
+#               [--keep-build-temp] [--quiet-build]
 #               [-c|--signing-config FILE] [-K|--release-keystore V] [-A|--release-key-alias V]
 #               [-B|--release-bundle-task V] [-P|--release-bundle-path V] [-G|--release-gradle-args V]
 #               ["Commit Message" | "@msg_file.txt"] [file1 file2 ...] [-- gradle-flag ...]
@@ -26,6 +26,12 @@
 #                       versionName is exactly NAME. No prompt. Absent: no release tag. With
 #                       --play the tag is on the versionCode bump; without it, on the commit
 #                       the builds use. A failed run deletes that tag. A bump commit stays.
+#     --quiet-build
+#                       each packaging step's Gradle output (standard, test, play) goes to
+#                       app/build/outputs/build_app/<step>-gradle.log instead of the terminal.
+#                       A pass prints one summary line per step; a failure prints Gradle's
+#                       errors and its "What went wrong" section, then the log path. Unit tests
+#                       are quiet either way (unit-tests-gradle.log). Default: unchanged.
 #     --keep-build-temp
 #                       debugging: keep this run's temp state instead of removing it. At exit,
 #                       on success, failure, INT and TERM, the run stops its Gradle daemon, waits
@@ -189,9 +195,9 @@ check_bundle_path() {  # release_bundle_path must be relative and inside the wor
 }
 
 # Help before re-exec, JDK lookup, or any build. A failure here is left for the parser below.
-USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-u] [-p] [-N] [-T NAME] [--keep-build-temp] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
+USAGE_LINE='usage: ./build_app [-h] [-s] [-t] [-u] [-p] [-N] [-T NAME] [--keep-build-temp] [--quiet-build] [signing options] ["MESSAGE" | @MSGFILE] [FILE ...] [-- GRADLE-FLAG ...]'
 _BA_GETOPT_O='+hstupNT:c:K:A:B:P:G:'
-_BA_GETOPT_L='help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:'
+_BA_GETOPT_L='help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,quiet-build,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:'
 _ba_usage() {
   cat <<EOF
 $USAGE_LINE
@@ -214,6 +220,8 @@ options:
   -T, --release-tag NAME       annotated tag on the commit these builds use (implies -N)
       --keep-build-temp        debugging: keep the run's daemon registry and test temp dir
                                (kept-daemon-run.<pid>, kept-build-app-tmp.<pid>), not remove them
+      --quiet-build            packaging Gradle output to app/build/outputs/build_app/<step>-gradle.log;
+                               a summary on pass, the errors and the log path on failure
   -c, --signing-config FILE    single-user Play signing: key=value file
   -K, --release-keystore V     single-user Play signing: release_keystore
   -A, --release-key-alias V    single-user Play signing: release_key_alias
@@ -321,7 +329,7 @@ moving_tag_name() {
 _ba_play_will_run() {
   local parsed a pre=() flag_seen=0 play=0
   local o="${_BA_GETOPT_O:-+hstupNT:c:K:A:B:P:G:}"
-  local l="${_BA_GETOPT_L:-help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:}"
+  local l="${_BA_GETOPT_L:-help,standard,test,unit-test,play,bundle,new-version,keep-build-temp,quiet-build,release-tag:,signing-config:,release-keystore:,release-key-alias:,release-bundle-task:,release-bundle-path:,release-gradle-args:}"
   for a in "$@"; do
     [ "$a" = "--" ] && break
     pre+=("$a")
@@ -576,6 +584,7 @@ RELEASE_TAG=""
 RELEASE_TAG_CREATED=false
 FORCE_NEW_VERSION=false  # -N/--new-version, or implied by --release-tag
 KEEP_BUILD_TEMP=false    # --keep-build-temp: keep the run's daemon registry and test temp dir
+QUIET_BUILD=false        # --quiet-build: packaging Gradle output to a log, summary on pass
 # Single-user Play signing, given explicitly (no implicit lookup): --signing-config FILE and/or
 # --release-keystore/--release-key-alias/--release-bundle-task/--release-bundle-path/
 # --release-gradle-args VALUE. Stored as SIGN_<key>; a key given twice is an error.
@@ -673,6 +682,7 @@ while true; do
     -p|--play|--bundle) BUILD_PLAY=true; FLAG_SEEN=true; shift ;;
     -N|--new-version) FORCE_NEW_VERSION=true; shift ;;
     --keep-build-temp) KEEP_BUILD_TEMP=true; shift ;;
+    --quiet-build) QUIET_BUILD=true; shift ;;
     -T|--release-tag)
       _ba_need "$1" "${2:-}"
       if [ -n "$RELEASE_TAG" ]; then
@@ -688,6 +698,16 @@ while true; do
 done
 if [ "$_ba_dd" -eq 1 ]; then
   set -- "$@" -- ${_ba_gradle[@]+"${_ba_gradle[@]}"}
+fi
+# A build already running in this checkout that this run did not start (orch/orphan-check:
+# silent when there is none): stop before committing or building anything.
+if [ -x orch/orphan-check ]; then
+  if ! _ba_orphans=$(./orch/orphan-check); then
+    echo "ERROR: a build is already running in this checkout; nothing committed or built:" >&2
+    printf '%s\n' "$_ba_orphans" >&2
+    echo "  Ask David whether to kill it (headless: STATUS: BLOCKED with the line above)." >&2
+    exit 1
+  fi
 fi
 if [ -n "$SIGN_SOURCE" ]; then
   if [ "$SINGLE_USER" = false ]; then
@@ -1816,6 +1836,37 @@ run_unit_tests() {
   fi
 }
 
+# ba_gradle STEP CMD...: run one packaging Gradle call. Default: output to the terminal as
+# always. --quiet-build: output to app/build/outputs/build_app/STEP-gradle.log (generated, under
+# app/build); on pass one summary line, on failure Gradle's errors, its "What went wrong"
+# section (or the last 40 lines when it has neither) and the log path. Returns CMD's status.
+ba_gradle() {
+  local step="$1" ret log_dir=app/build/outputs/build_app
+  shift
+  if [ "$QUIET_BUILD" != true ]; then
+    "$@"
+    return
+  fi
+  local log="$log_dir/$step-gradle.log"
+  (umask "$BUILD_UMASK"; mkdir -p "$log_dir") || return 1
+  rm -f "$log" || return 1
+  "$@" >"$log" 2>&1
+  ret=$?
+  if [ "$ret" -eq 0 ]; then
+    echo "  $step: $(grep -E '^(BUILD SUCCESSFUL|[0-9]+ actionable tasks?:)' "$log" | tr '\n' ' ' | sed 's/ $//') (full output: $log)"
+  else
+    echo "  $step: Gradle failed (exit $ret). Errors:"
+    if grep -q -E '^\* What went wrong:|^e: |: error:' "$log"; then
+      grep -E '^e: |: error:' "$log" | head -n 40
+      awk '/^\* What went wrong:/ { on = 1 } /^\* (Try|Get more help|Exception is):/ { on = 0 } on' "$log" | head -n 60
+    else
+      tail -n 40 "$log"
+    fi
+    echo "  Full Gradle output: $log"
+  fi
+  return "$ret"
+}
+
 # APK build: $1 = standard|test; remaining args = gradle tasks. Previous outputs of that build's
 # variants are removed first, so the recorded APKs (android-build-info stamp, from Gradle's
 # output-metadata.json) are this run's; the stamp ties them to this commit for ./deploy.
@@ -1834,7 +1885,7 @@ build_apks() {
   rm -f "app/build/outputs/build_app/$label.json" || exit 1
   "$_BA_INFO" clean "$label" || exit 1
   # This run's daemon (GRADLE_BASE); stopped by the EXIT trap.
-  (umask "$BUILD_UMASK"; "${GRADLE_BASE[@]}" "${GRADLE_ARGS[@]}" "${extra[@]}" "${tasks[@]}")
+  (umask "$BUILD_UMASK"; ba_gradle "$label" "${GRADLE_BASE[@]}" "${GRADLE_ARGS[@]}" "${extra[@]}" "${tasks[@]}")
   ret=$?
   ve_reset_gradle_daemon_dir || exit 1
   repair_build_perms
@@ -1888,7 +1939,7 @@ build_play() {
   # gradlew is '#!/usr/bin/env sh' and dash silently drops such variables, so it runs under bash.
   (umask "$BUILD_UMASK"
    export BA_STORE_FILE="$RELEASE_KEYSTORE" BA_KEY_ALIAS="$RELEASE_KEY_ALIAS" BA_STORE_PASSWORD BA_KEY_PASSWORD
-   exec python3 -c '
+   ba_gradle play python3 -c '
 import os, sys
 e = os.environ
 for src, name in (("BA_STORE_FILE", "store.file"), ("BA_STORE_PASSWORD", "store.password"),
