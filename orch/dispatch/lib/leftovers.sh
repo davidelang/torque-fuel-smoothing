@@ -21,7 +21,7 @@
 # A new source file, doc, patch or any other untracked path outside those is a leftover, also inside a
 # generated dir's parent (build/ is generated; src/build/ or a file named build is not).
 
-LEFT_TOP=(); LEFT_ANY=(); LEFT_MODULE=""; LEFT_FILES=(); LEFT_WORKTREES=""
+LEFT_TOP=(); LEFT_ANY=(); LEFT_MODULE=""; LEFT_FILES=(); LEFT_WORKTREES=""; LEFT_EXCL=()
 
 # left_build_array NAME: the words of build_app's 'NAME=(a b c)' line; an error when build_app has none
 left_build_array() {
@@ -91,13 +91,31 @@ left_not_leftover() {
   return 1
 }
 
+# left_status_excludes: LEFT_EXCL = git pathspecs that keep the build's generated directories out of
+# 'git status', so git never walks them (an unreadable .gradle-home/ would otherwise print
+# "warning: could not open directory ... Permission denied" and, being untracked, count as a leftover).
+# A directory that holds a tracked file is not excluded: a change to it must still show. Needs left_load.
+left_status_excludes() {
+  local t
+  LEFT_EXCL=()
+  for t in "${LEFT_TOP[@]}"; do
+    [[ -z "$(git -C "$WORKTREE" ls-files -- ":(top)$t" | head -n 1)" ]] && LEFT_EXCL+=(":(exclude,top)$t")
+    [[ -z "$(git -C "$WORKTREE" ls-files -- ":(top)$t.dlang-owned" | head -n 1)" ]] && LEFT_EXCL+=(":(exclude,top)$t.dlang-owned")
+  done
+  for t in "${LEFT_ANY[@]}"; do
+    [[ -z "$(git -C "$WORKTREE" ls-files -- ":(glob)**/$t/**" | head -n 1)" ]] && LEFT_EXCL+=(":(exclude,glob)**/$t/**")
+  done
+  return 0
+}
+
 # leftovers: changed tracked paths and untracked paths ('?? path'), one per line (git status --porcelain),
 # without the agent logs and the paths listed at the top of this file.
 leftovers() {
   local out line
-  out=$(git -C "$WORKTREE" status --porcelain) || die "git status in $WORKTREE failed (git's message is above)"
-  [[ -n "$out" ]] || return 0
   left_load
+  left_status_excludes
+  out=$(git -C "$WORKTREE" status --porcelain -- . "${LEFT_EXCL[@]}") || die "git status in $WORKTREE failed (git's message is above)"
+  [[ -n "$out" ]] || return 0
   while IFS= read -r line; do
     if [[ "$line" =~ ^..\ (work-history/)?(ENGINEERING_LOG\.md|TODO\.md|project-facts\.md)$ ]]; then continue; fi
     if [[ "$line" == '?? '* ]] && left_not_leftover "${line:3}"; then continue; fi

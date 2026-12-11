@@ -14,7 +14,7 @@
 # first queued plan not yet sent; with no queue, the one plan there not yet sent; none or
 # several is an error that lists them (it never guesses). Default channel-send arguments: planner coder IMPLEMENT
 # --field PLAN=<plan> --field "FROM-STEP=the beginning". Checks before anything is sent: PLAN is
-# a file; the tree is clean (untracked files included); the arguments name PLAN. On exit 0 it
+# a file; the tree has no leftovers (the dispatcher's check: changed or untracked files, not the build's generated directories or the agent logs); the arguments name PLAN. On exit 0 it
 # appends `- <UTC> sent <PLAN> HEAD <12-hex> tree clean: <channel-send's last line>` under
 # `## Sends` in the state file (default <sandbox_dir>/planner-state/<topic>.md, topic default
 # the branch, / as -), adding that section at the end when missing; nothing else changes.
@@ -140,7 +140,15 @@ fi
 named=0
 for a in "$@"; do [[ "$a" == *"$plan"* || "$a" == *"${plan##*/}"* ]] && named=1; done
 [[ $named == 1 ]] || die "the channel-send arguments do not name $plan"
-dirty="$(git status --porcelain)" || die "git status failed"
+# The dispatcher's own leftover check (one definition): changed tracked files and untracked files,
+# except the build's generated directories (build_app's GENERATED_* lines), ENGINEERING_LOG.md,
+# TODO.md, project-facts.md, .gemini/plans/, other worktrees and the like.
+WORKTREE="$PWD"; PROG="$prog"
+lib="$(dirname -- "$(readlink -f -- "$0")")/dispatch/lib/leftovers.sh"
+[[ -f "$lib" ]] || die "missing $lib"
+# shellcheck source=dispatch/lib/leftovers.sh
+. "$lib"
+dirty="$(leftovers)" || exit 2
 [[ -z "$dirty" ]] || die "tree not clean: $(tr '\n' ' ' <<<"$dirty")"
 head="$(git rev-parse --short=12 HEAD)" || die "no HEAD"
 [[ -x "$send" ]] || die "missing $send"
