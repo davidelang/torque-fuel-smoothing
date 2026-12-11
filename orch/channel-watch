@@ -1,19 +1,73 @@
 #!/usr/bin/env bash
-# channel-watch: run the channel's channel-arm watch and put each message's content on its
-# FILE line, so a monitor wake shows the message without another read.
-#   orch/channel-watch <channel-arm arguments, e.g. planner>
-# Every line of channel-arm passes through unchanged, except a `FILE <path>` line, which
-# becomes one line: `FILE <path> :: <header and body, newlines as " | ", at most
-# CHANNEL_WATCH_MAX (default 1500) characters>`, ending ` ...[cut]` when shortened.
-# The watch stays armed: channel-arm keeps running and this only rewrites its output.
-# Mechanism stays in agent-coordination-tickets; this wrapper only formats.
+# channel-watch: the one command for /channel join and re-arm. It arms the node and watches it,
+# so the caller never decides whether channel-arm already ran.
+#   orch/channel-watch [<diag> | diag=<path>] <role>
+# <diag> defaults to this branch's sandbox/connect/<branch>/config.diag (channel-arm's default).
+# 1. Arguments: `diag=<path>` is taken as <path>; `--whatineedtoknow` is refused (it only prints
+#    instructions and would end the watch at once).
+# 2. Re-arm: when nodes/<role>/arm.pid (next to the role's inbox, named in the diag) records a
+#    live channel-arm of this node on this host, that old watch is stopped (TERM to it and its
+#    parent channel-watch), so this session's watch takes over instead of failing with
+#    ALREADY-WATCHING (exit 3). channel-arm replaces a stale arm.pid itself.
+# 3. Watch: channel-arm runs and every line passes through unchanged, except a `FILE <path>`
+#    line, which becomes one line: `FILE <path> :: <header and body, newlines as " | ", at most
+#    CHANNEL_WATCH_MAX (default 1500) characters>`, ending ` ...[cut]` when shortened.
+# An invalid diag, role or inbox fails at once: channel-arm's error, its exit status (1), no READY.
+# Only real incoming messages print a line starting `FILE `.
+# Mechanism stays in agent-coordination-tickets; this wrapper only arms, re-arms and formats.
 set -uo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 arm="${CHANNEL_ARM:-$root/third_party/agent-coordination-tickets/artifact/channel-arm}"
 max="${CHANNEL_WATCH_MAX:-1500}"
-[[ $# -ge 1 ]] || { echo "usage: orch/channel-watch <channel-arm arguments>" >&2; exit 2; }
+usage() { echo "usage: orch/channel-watch [<diag> | diag=<path>] <role>" >&2; exit 2; }
+[[ $# -ge 1 ]] || usage
 [[ -x "$arm" ]] || { echo "channel-watch: missing $arm" >&2; exit 2; }
 [[ "$max" =~ ^[0-9]+$ ]] || { echo "channel-watch: CHANNEL_WATCH_MAX must be digits" >&2; exit 2; }
+
+args=()
+for a in "$@"; do
+  case "$a" in
+    --whatineedtoknow) echo "channel-watch: --whatineedtoknow only prints instructions; run channel-watch without it" >&2; exit 2 ;;
+    diag=*) args+=("${a#diag=}") ;;
+    *) args+=("$a") ;;
+  esac
+done
+case "${#args[@]}" in
+  1) diag=""; role="${args[0]}" ;;
+  2) diag="${args[0]}"; role="${args[1]}" ;;
+  *) usage ;;
+esac
+if [[ -z "$diag" ]]; then
+  if top="$(git rev-parse --show-toplevel)" && branch="$(git symbolic-ref -q --short HEAD)"; then
+    diag="$top/sandbox/connect/$branch/config.diag"
+  fi
+fi
+
+# alive PID: a running (not zombie) process
+alive() { local s; [[ -r "/proc/$1/status" ]] || return 1; s="$(sed -n 's/^State:[[:space:]]*\([A-Z]\).*/\1/p' "/proc/$1/status")"; [[ -n "$s" && "$s" != Z ]]; }
+is_arm() { [[ -r "/proc/$1/cmdline" ]] && tr '\0' '\n' <"/proc/$1/cmdline" | grep -qx -- "$role" && tr '\0' '\n' <"/proc/$1/cmdline" | grep -q 'channel'; }
+
+rearm() {
+  local inbox pidfile pid host ppid i
+  [[ -n "$diag" && -f "$diag" ]] || return 0
+  inbox="$(awk -v r="$role" '$1 == "node" && $2 == r { print $3; exit }' "$diag")"
+  [[ -n "$inbox" ]] || return 0
+  pidfile="$(dirname -- "$inbox")/arm.pid"
+  [[ -f "$pidfile" ]] || return 0
+  read -r pid host <"$pidfile"
+  [[ "$pid" =~ ^[0-9]+$ && "$host" == "$(hostname)" ]] || return 0
+  alive "$pid" && is_arm "$pid" || return 0
+  ppid="$(sed -n 's/^PPid:[[:space:]]*//p' "/proc/$pid/status")"
+  kill -TERM "$pid"
+  if [[ "$ppid" =~ ^[0-9]+$ && "$ppid" -gt 1 && -r "/proc/$ppid/cmdline" ]] && tr '\0' ' ' <"/proc/$ppid/cmdline" | grep -q 'channel-watch'; then
+    kill -TERM "$ppid"
+  fi
+  for ((i = 0; i < 50; i++)); do alive "$pid" || break; sleep 0.1; done
+  if alive "$pid"; then kill -KILL "$pid"; sleep 0.2; fi
+  echo "channel-watch: re-armed $role (stopped the earlier watch, pid $pid)"
+  return 0
+}
+rearm
 
 summary() {
   local f="$1" text
@@ -22,7 +76,7 @@ summary() {
   if (( ${#text} > max )); then printf '%s ...[cut]' "${text:0:max}"; else printf '%s' "$text"; fi
 }
 
-"$arm" "$@" | while IFS= read -r line; do
+"$arm" "${args[@]}" | while IFS= read -r line; do
   if [[ "$line" =~ ^FILE[[:space:]]+(.+)$ ]]; then
     path="${BASH_REMATCH[1]}"
     printf 'FILE %s :: %s\n' "$path" "$(summary "$path")"

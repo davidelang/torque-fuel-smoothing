@@ -14,7 +14,8 @@
 # first queued plan not yet sent; with no queue, the one plan there not yet sent; none or
 # several is an error that lists them (it never guesses). Default channel-send arguments: planner coder IMPLEMENT
 # --field PLAN=<plan> --field "FROM-STEP=the beginning". Checks before anything is sent: PLAN is
-# a file; the tree has no leftovers (the dispatcher's check: changed or untracked files, not the build's generated directories or the agent logs); the arguments name PLAN. On exit 0 it
+# a file; the tree has no leftovers (the dispatcher's check: changed or untracked files, not the build's generated directories or the agent logs), unless the plan has a 'Leftovers:'
+# header line, as the dispatcher allows (then the leftovers are named on stderr and the plan is sent); the arguments name PLAN. On exit 0 it
 # appends `- <UTC> sent <PLAN> HEAD <12-hex> tree clean: <channel-send's last line>` under
 # `## Sends` in the state file (default <sandbox_dir>/planner-state/<topic>.md, topic default
 # the branch, / as -), adding that section at the end when missing; nothing else changes.
@@ -149,7 +150,15 @@ lib="$(dirname -- "$(readlink -f -- "$0")")/dispatch/lib/leftovers.sh"
 # shellcheck source=dispatch/lib/leftovers.sh
 . "$lib"
 dirty="$(leftovers)" || exit 2
-[[ -z "$dirty" ]] || die "tree not clean: $(tr '\n' ' ' <<<"$dirty")"
+# As the dispatcher: leftovers stop the send only when the plan has no 'Leftovers:' header line.
+if [[ -n "$dirty" ]]; then
+  keep="$(sed -n -E 's/^(\*\*)?Leftovers:(\*\*)?[[:space:]]*(.*)$/\3/p' "$plan" | head -n 1 | tr -d '\r')"
+  if [[ -z "$keep" ]]; then
+    echo "$prog: leftovers:" >&2; printf '%s\n' "$dirty" >&2
+    die "tree not clean: $(tr '\n' ' ' <<<"$dirty")(the plan has no 'Leftovers:' line)"
+  fi
+  echo "$prog: tree has leftovers the plan takes over (Leftovers: $keep): $(tr '\n' ' ' <<<"$dirty")" >&2
+fi
 head="$(git rev-parse --short=12 HEAD)" || die "no HEAD"
 [[ -x "$send" ]] || die "missing $send"
 

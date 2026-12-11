@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# dispatch-launch-hook: the launch hook run-script-{grok,antigravity}-{coder,reviewer,tester} give the
+# dispatch-launch-hook: the launch hook run-script-{grok,composer,antigravity}-{coder,reviewer,tester} give the
 # dispatcher orch/dispatch/dispatch (-l). The dispatcher calls
 #   dispatch-launch-hook --role ROLE --access read-write|read-only --job-dir DIR --worktree DIR -- AGENT-ARGV...
 # and this runs AGENT-ARGV for that role, as the user it is called as (the wrapper already
@@ -111,7 +111,7 @@ PY
 fi
 
 if [[ "$prog" == agy ]]; then
-  # agy models carry the effort in their name ("Gemini 3.8 Flash (Low)") and agy refuses
+  # agy models carry the effort in their name ("Gemini 4 Carbon (High)") and agy refuses
   # --effort beside --model, so: with --model, no --effort; without, the role's
   # roles.config effort mapped to low|medium|high|max (xhigh -> max).
   agy_effort() { case "$1" in xhigh|max) echo max ;; low|medium|high) echo "$1" ;; minimal|none) echo low ;; *) echo "" ;; esac; }

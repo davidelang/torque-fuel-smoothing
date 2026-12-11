@@ -261,6 +261,16 @@ run_agent() {
   # A backend without a cost field (antigravity) leaves A_COST empty; the reason is in cost.err.
   if ! A_COST=$(backend_cost "$dir/agent.out" 2>"$dir/cost.err"); then A_COST=""; fi
   say "END $role${review:+ ($review)} rc=$A_RC cost=${A_COST:-?}"
+  # Token counts from the agent's own result (backend_usage), read locally: no network, no
+  # quota. Said on stderr only, so stdout (and anything that reads it) is unchanged.
+  if A_USAGE=$(backend_usage "$dir/agent.out" 2>"$dir/usage.err"); then
+    printf '%s\n' "$A_USAGE" >"$dir/usage.txt"
+    err "USAGE $role${review:+ ($review)} $A_USAGE"
+    usage_add "$A_USAGE"
+  else
+    A_USAGE=""
+    err "USAGE $role${review:+ ($review)} none: no usage in the agent's output${A_LAUNCH:+ (it did not start)} (see $dir/usage.err)"
+  fi
   if [[ ( $A_RC -eq 126 || $A_RC -eq 127 ) && ! -s "$dir/agent.out" ]]; then
     A_LAUNCH=$(tail -n 5 "$dir/agent.err" | tr -s '\n' ' ' | sed 's/ *$//')
     A_LAUNCH="agent did not start (launch exit $A_RC): ${A_LAUNCH:-no error text} (see $dir/agent.err)"
@@ -732,9 +742,25 @@ stop_checkall() {
   CHECKALL_PIDS=()
   [[ $bad == 0 ]]
 }
+# usage_add LINE: add one backend_usage line's in/cached/out/total to this process's totals.
+U_SESSIONS=0; U_IN=0; U_CACHED=0; U_OUT=0; U_TOTAL=0
+usage_add() {
+  local kv k v
+  U_SESSIONS=$((U_SESSIONS + 1))
+  for kv in $1; do
+    k="${kv%%=*}"; v="${kv#*=}"
+    [[ "$v" =~ ^[0-9]+$ ]] || continue
+    case "$k" in in) U_IN=$((U_IN + v)) ;; cached) U_CACHED=$((U_CACHED + v)) ;; out) U_OUT=$((U_OUT + v)) ;; total) U_TOTAL=$((U_TOTAL + v)) ;; esac
+  done
+  return 0
+}
 # exit_cleanup: the EXIT trap. Keeps the exit status, except that a stop that failed makes it 1.
+# Last, on stderr: this run's token totals over every agent session it started.
 exit_cleanup() {
   local rc=$?
+  if [[ $U_SESSIONS -gt 0 ]]; then
+    err "USAGE TOTAL sessions=$U_SESSIONS in=$U_IN cached=$U_CACHED out=$U_OUT total=$U_TOTAL"
+  fi
   if [[ -n "${WATCH_PID:-}" ]]; then stop_watch || rc=1; fi
   stop_checkall || rc=1
   exit "$rc"

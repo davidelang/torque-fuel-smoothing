@@ -473,7 +473,9 @@ def resolve_grants(
         # Optional caches some CLIs use.
         # agy (Antigravity): ~/.gemini/antigravity-cli holds its log, state, conversations and
         # the file login token it refreshes; headless agy fails "not logged in" without it.
-        for sub in (".cache/grok", ".local/share/grok", ".gemini/antigravity-cli"):
+        # agy also keeps its file secret store in ~/.config/antigravity (plugin-secrets.json);
+        # main() creates it before an agy run, since Landlock forbids the mkdir after.
+        for sub in (".cache/grok", ".local/share/grok", ".gemini/antigravity-cli", ".config/antigravity"):
             cand = Path(home) / sub
             if cand.is_dir():
                 dirs.append(str(cand.resolve()))
@@ -602,6 +604,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     worktree = Path(args.worktree).resolve()
+    cmd = list(args.command)
+    if cmd and cmd[0] == "--":
+        cmd = cmd[1:]
+    # agy writes ~/.config/antigravity/plugin-secrets.json at start. Under Landlock it cannot
+    # mkdir a missing ~/.config/antigravity ("mkdir ...: permission denied", ai-coder
+    # 2026-11-23), and grants cover only existing directories, so make it here, before
+    # Landlock, as the agent's own user.
+    home = os.environ.get("HOME") or ""
+    if cmd and os.path.basename(cmd[0]) == "agy" and home:
+        (Path(home) / ".config" / "antigravity").mkdir(mode=0o700, parents=True, exist_ok=True)
     dirs, files, meta = resolve_grants(args.role, worktree)
 
     if args.dump_grants:
@@ -615,10 +627,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for f in files:
             print(f"file:{f}")
         return 0
-
-    cmd = list(args.command)
-    if cmd and cmd[0] == "--":
-        cmd = cmd[1:]
 
     if os.environ.get("AGENT_LANDLOCK_DISABLE", "0") in ("1", "true", "yes"):
         _warn("AGENT_LANDLOCK_DISABLE=1 — exec bare")

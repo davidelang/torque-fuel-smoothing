@@ -128,6 +128,10 @@ shared run-antigravity-planner
 shared run-script-antigravity-coder
 shared run-script-antigravity-reviewer
 shared run-script-antigravity-tester
+# Headless dispatcher wrappers on Cursor's Composer 2.5 (grok -m composer-2.5[fast=false])
+shared run-script-composer-coder
+shared run-script-composer-reviewer
+shared run-script-composer-tester
 opt landlock.config
 opt landlock.config.example
 shared orch/agent-landlock

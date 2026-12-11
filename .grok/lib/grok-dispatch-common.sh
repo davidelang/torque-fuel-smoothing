@@ -3,7 +3,8 @@
 # run-script-antigravity-{coder,reviewer,tester} (command line checked live once; no full job yet) and
 # helpers for orch/dispatch-launch-hook.
 # A wrapper sets WRAPPER_ROLE, and for antigravity WRAPPER_BACKEND=antigravity plus
-# WRAPPER_MODEL (its default, overridable by ANTIGRAVITY_<ROLE>_MODEL, as run-antigravity-*).
+# WRAPPER_MODEL (its default, overridable by ANTIGRAVITY_<ROLE>_MODEL, as run-antigravity-*);
+# for composer WRAPPER_BACKEND=composer (grok with -m WRAPPER_MODEL, COMPOSER_<ROLE>_MODEL).
 # The antigravity wrappers add -b antigravity -m <model>; the hook maps roles.config
 # effort (xhigh -> max) and adds --add-dir <sandbox>.
 #
@@ -112,7 +113,7 @@ dc_context_tokens() {
 set -euo pipefail
 [[ -n "${GROK_LAUNCHER_DIR:-}" && -n "${WRAPPER_ROLE:-}" ]] || { echo "set GROK_LAUNCHER_DIR and WRAPPER_ROLE in the run-script-* wrapper" >&2; exit 2; }
 WRAPPER_BACKEND="${WRAPPER_BACKEND:-grok}"
-case "$WRAPPER_BACKEND" in grok|antigravity) ;; *) echo "unknown WRAPPER_BACKEND=$WRAPPER_BACKEND" >&2; exit 2 ;; esac
+case "$WRAPPER_BACKEND" in grok|antigravity|composer) ;; *) echo "unknown WRAPPER_BACKEND=$WRAPPER_BACKEND" >&2; exit 2 ;; esac
 DC_PROG="run-script-$WRAPPER_BACKEND-$WRAPPER_ROLE"
 DC_ROOT="$(cd "$GROK_LAUNCHER_DIR" && pwd)"
 DC_PIN="$DC_ROOT/third_party/agent-coordination-tickets/artifact"
@@ -151,6 +152,7 @@ from this worktree at run time:
   -N $WRAPPER_ROLE  -l orch/dispatch-launch-hook  -c <pin>/artifact/channel  -C <this worktree>
 U
   [[ "$WRAPPER_BACKEND" == antigravity ]] && echo "  -b antigravity  -m '${WRAPPER_MODEL:-}'   (agy: no turn cap; the model name carries the effort)"
+  [[ "$WRAPPER_BACKEND" == composer ]] && echo "  -m '${WRAPPER_MODEL:-}'   (grok-build backend; Composer has no effort levels)"
   [[ "$WRAPPER_ROLE" == coder ]] && echo "  --retry-effort <roles.config executor retry_effort>  --failure-log-dir <sandbox>/implementation-failure-logs
   (the dispatcher's done check is orch/done-check in this worktree)"
   echo
@@ -235,7 +237,7 @@ dispatch_wrapper_main() {
   # project.config $HOME values are the invoker's (see dc_cfg); kept across the user switch.
   export DISPATCH_INVOKER_HOME="${DISPATCH_INVOKER_HOME:-$HOME}"
   local bin_key bin
-  case "$WRAPPER_BACKEND" in grok) bin_key=grok_bin_default ;; antigravity) bin_key=antigravity_bin ;; esac
+  case "$WRAPPER_BACKEND" in grok|composer) bin_key=grok_bin_default ;; antigravity) bin_key=antigravity_bin ;; esac
   bin="$(dc_cfg "$bin_key")"
   [[ -n "$bin" && -x "$bin" ]] || dc_die "agent program not executable: ${bin:-<empty>} (project.config $bin_key)"
   # Asked (if at all) before the switch; the re-run gets the answer as -d.
@@ -245,6 +247,9 @@ dispatch_wrapper_main() {
   if [[ "$WRAPPER_BACKEND" == antigravity ]]; then
     defaults+=(-b antigravity)
     if [[ -n "${WRAPPER_MODEL:-}" ]]; then defaults+=(-m "$WRAPPER_MODEL"); fi
+  elif [[ "$WRAPPER_BACKEND" == composer ]]; then
+    [[ -n "${WRAPPER_MODEL:-}" ]] || dc_die "WRAPPER_MODEL is empty in $DC_PROG"
+    defaults+=(-m "$WRAPPER_MODEL")
   fi
   if [[ "$DC_ROLE" == executor ]]; then
     defaults+=(--failure-log-dir "$(dc_sandbox_dir "$DC_ROOT")/implementation-failure-logs")

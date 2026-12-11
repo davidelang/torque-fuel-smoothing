@@ -522,7 +522,9 @@ grok_launch_main() {
 # ---- antigravity (agy) ----------------------------------------------------
 # Same users, Landlock (incl. ~/.gemini/antigravity-cli + /dev/ptmx,/dev/pts/*),
 # env and roles.config as grok. Differences:
-#   model   ANTIGRAVITY_FORCE_MODEL / FORCE_MODEL / ANTIGRAVITY_<ROLE>_MODEL / roles.config antigravity_model=
+#   model   ANTIGRAVITY_FORCE_MODEL / FORCE_MODEL / ANTIGRAVITY_<ROLE>_MODEL / roles.config antigravity_model=,
+#           else "Gemini 4 Carbon (High)" (agy's most capable model in its Gemini quota group, not
+#           the Claude and GPT group) unless ANTIGRAVITY_REASONING_EFFORT asks for agy's default
 #   card    passed via -i "<role card>\n\nLaw: AGENTS.md ..." (agy has no --rules flag)
 #   flags   --add-dir "$SANDBOX_DIR"; CHANNEL_AGENT=agy
 launch_antigravity_with_prompt() {
@@ -538,6 +540,7 @@ launch_antigravity_with_prompt() {
   cd "$SCRIPT_DIR" || exit 1
   local role_model_var="ANTIGRAVITY_${ROLE_KEY^^}_MODEL"
   local model="${ANTIGRAVITY_FORCE_MODEL:-${FORCE_MODEL:-${!role_model_var:-$(role_cfg antigravity_model)}}}"
+  if [[ -z "$model" && -z "${ANTIGRAVITY_REASONING_EFFORT:-}" ]]; then model="Gemini 4 Carbon (High)"; fi
   local model_args=()
   [[ -n "$model" ]] && model_args=(--model "$model")
   local effort_args=()
