@@ -164,6 +164,50 @@ cfg() {
   sed -n "/^$1=/{s/^$1=//;p;q}" project.config | tr -d '\r'
 }
 
+# Standalone checkout: master without the orchestration branch has no orch/ve-resolve-orch.
+# Single-user mode then defines the few helpers it uses from that file here (same behavior;
+# keep in sync with orch/ve-resolve-orch). With orch/ve-resolve-orch present it is always used.
+_deploy_standalone_sdk_helpers() {
+  ve_android_sdk_dir() {
+    local wt props sdk=""
+    wt="$(cd "$1" && pwd)" || return 1
+    props="$wt/local.properties"
+    if [ -f "$props" ]; then
+      sdk=$(sed -n 's/^sdk\.dir=//p' "$props" | tr -d '\r' | head -1)
+    fi
+    if [ -n "$sdk" ]; then
+      printf '%s\n' "$sdk"
+      return 0
+    fi
+    if [ -n "${ANDROID_HOME:-}" ]; then
+      printf '%s\n' "$ANDROID_HOME"
+      return 0
+    fi
+    echo "ERROR: no Android SDK: sdk.dir is not set in $props and ANDROID_HOME is not set." >&2
+    echo "  Set one of them to the Android SDK root (must contain build-tools/*/aapt2)." >&2
+    return 1
+  }
+  ve_aapt2_from_sdk() {
+    local sdk ver aapt
+    sdk=$(ve_android_sdk_dir "$1") || return 1
+    if [ ! -d "$sdk/build-tools" ]; then
+      echo "ERROR: no build-tools directory under the Android SDK $sdk" >&2
+      return 1
+    fi
+    while IFS= read -r ver; do
+      [ -n "$ver" ] || continue
+      aapt="$sdk/build-tools/$ver/aapt2"
+      if [ -f "$aapt" ] && [ -x "$aapt" ]; then
+        printf '%s\n' "$aapt"
+        return 0
+      fi
+    done < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V -r)
+    echo "ERROR: no executable aapt2 under $sdk/build-tools/*/aapt2" >&2
+    echo "  Install Android SDK build-tools, or ensure aapt2 is a regular executable file." >&2
+    return 1
+  }
+}
+
 # require_named_branch / moving_tag_name: keep in sync with build_app.
 # git rev-parse --abbrev-ref HEAD is "HEAD" when the checkout is detached. Using that as
 # a branch name produced tags called HEAD/builds and HEAD/deployed. Refuse that.
@@ -362,12 +406,15 @@ if [ "$play" -eq 1 ]; then
     echo "ERROR: android-build-info select play printed '$_kw $PLAY_AAB $PLAY_VC $PLAY_COMMIT $_rest'" >&2
     exit 1
   fi
-  if [ ! -f "$_DEPLOY_HERE/orch/ve-resolve-orch" ]; then
+  if [ -f "$_DEPLOY_HERE/orch/ve-resolve-orch" ]; then
+    # shellcheck source=/dev/null
+    . "$_DEPLOY_HERE/orch/ve-resolve-orch"
+  elif [ "$SINGLE_USER" = true ]; then
+    _deploy_standalone_sdk_helpers
+  else
     echo "ERROR: $_DEPLOY_HERE/orch/ve-resolve-orch missing (needed to locate the SDK aapt2)" >&2
     exit 1
   fi
-  # shellcheck source=/dev/null
-  . "$_DEPLOY_HERE/orch/ve-resolve-orch"
   if ! AAPT2=$(ve_aapt2_from_sdk "$_DEPLOY_HERE"); then
     echo "ERROR: cannot locate the SDK aapt2 (sdk.dir in local.properties, or ANDROID_HOME) to read the bundle" >&2
     exit 1
@@ -425,12 +472,15 @@ if [ -z "$BUILD_COMMIT" ]; then
   echo "ERROR: android-build-info select printed no 'built <commit>' line" >&2
   exit 1
 fi
-if [ ! -f "$_DEPLOY_HERE/orch/ve-resolve-orch" ]; then
+if [ -f "$_DEPLOY_HERE/orch/ve-resolve-orch" ]; then
+  # shellcheck source=/dev/null
+  . "$_DEPLOY_HERE/orch/ve-resolve-orch"
+elif [ "$SINGLE_USER" = true ]; then
+  _deploy_standalone_sdk_helpers
+else
   echo "ERROR: $_DEPLOY_HERE/orch/ve-resolve-orch missing (needed to locate the SDK aapt2)" >&2
   exit 1
 fi
-# shellcheck source=/dev/null
-. "$_DEPLOY_HERE/orch/ve-resolve-orch"
 if ! AAPT2=$(ve_aapt2_from_sdk "$_DEPLOY_HERE"); then
   echo "ERROR: cannot locate the SDK aapt2 (sdk.dir in local.properties, or ANDROID_HOME) to read the APKs" >&2
   exit 1

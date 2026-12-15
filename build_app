@@ -287,6 +287,71 @@ cfg() {
 # Script dir (needed before re-exec, so a Play versionCode query can run as the invoker).
 _BA_DIR="$(cd "$(dirname "$0")" && pwd)"
 
+# Standalone checkout: master without the orchestration branch has no orch/ve-resolve-orch.
+# Single-user mode then defines the few helpers it uses from that file here (same behavior;
+# keep in sync with orch/ve-resolve-orch). With orch/ve-resolve-orch present it is always used.
+_ba_standalone_ve_helpers() {
+  ve_android_sdk_dir() {
+    local wt props sdk=""
+    wt="$(cd "$1" && pwd)" || return 1
+    props="$wt/local.properties"
+    if [ -f "$props" ]; then
+      sdk=$(sed -n 's/^sdk\.dir=//p' "$props" | tr -d '\r' | head -1)
+    fi
+    if [ -n "$sdk" ]; then
+      printf '%s\n' "$sdk"
+      return 0
+    fi
+    if [ -n "${ANDROID_HOME:-}" ]; then
+      printf '%s\n' "$ANDROID_HOME"
+      return 0
+    fi
+    echo "ERROR: no Android SDK: sdk.dir is not set in $props and ANDROID_HOME is not set." >&2
+    echo "  Set one of them to the Android SDK root (must contain build-tools/*/aapt2)." >&2
+    return 1
+  }
+  ve_aapt2_from_sdk() {
+    local sdk ver aapt
+    sdk=$(ve_android_sdk_dir "$1") || return 1
+    if [ ! -d "$sdk/build-tools" ]; then
+      echo "ERROR: no build-tools directory under the Android SDK $sdk" >&2
+      return 1
+    fi
+    while IFS= read -r ver; do
+      [ -n "$ver" ] || continue
+      aapt="$sdk/build-tools/$ver/aapt2"
+      if [ -f "$aapt" ] && [ -x "$aapt" ]; then
+        printf '%s\n' "$aapt"
+        return 0
+      fi
+    done < <(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | sort -V -r)
+    echo "ERROR: no executable aapt2 under $sdk/build-tools/*/aapt2" >&2
+    echo "  Install Android SDK build-tools, or ensure aapt2 is a regular executable file." >&2
+    return 1
+  }
+  ve_reset_gradle_daemon_dir() {
+    local home="${GRADLE_USER_HOME:-}"
+    if [ -z "$home" ]; then
+      echo "ERROR: ve_reset_gradle_daemon_dir: GRADLE_USER_HOME unset" >&2
+      return 1
+    fi
+    case "$home" in
+      */.gradle-home) ;;
+      *)
+        echo "ERROR: GRADLE_USER_HOME is not a worktree .gradle-home: $home" >&2
+        return 1
+        ;;
+    esac
+    if [ -e "$home/daemon" ]; then
+      rm -rf "$home/daemon" || {
+        echo "ERROR: cannot remove $home/daemon (do not chmod it)." >&2
+        return 1
+      }
+    fi
+    return 0
+  }
+}
+
 # require_named_branch [WHAT]
 # git rev-parse --abbrev-ref HEAD is "HEAD" when the checkout is detached. Using that as
 # a branch name produced tags called HEAD/builds and HEAD/deployed. Refuse that.
@@ -400,12 +465,15 @@ query_play_upstream_version_code() {
   _pp_query=("$_BA_DIR/play-publish" --max-version-code --key "$sa")
   [ -n "$pkg" ] && _pp_query+=(--package "$pkg")
   if [ -n "$play_query_aab" ]; then
-    if [ ! -f "$_BA_DIR/orch/ve-resolve-orch" ]; then
+    if [ -f "$_BA_DIR/orch/ve-resolve-orch" ]; then
+      # shellcheck source=/dev/null
+      . "$_BA_DIR/orch/ve-resolve-orch"
+    elif [ "$SINGLE_USER" = true ]; then
+      _ba_standalone_ve_helpers
+    else
       echo "ERROR: missing $_BA_DIR/orch/ve-resolve-orch (needed to locate the SDK aapt2 to read $play_query_aab)." >&2
       exit 1
     fi
-    # shellcheck source=/dev/null
-    . "$_BA_DIR/orch/ve-resolve-orch"
     if ! aapt2=$(ve_aapt2_from_sdk "$_BA_DIR"); then
       echo "ERROR: cannot locate the SDK aapt2 (sdk.dir in local.properties, or ANDROID_HOME) to read $play_query_aab. Nothing built or committed." >&2
       exit 1
@@ -1507,12 +1575,15 @@ fi
 
 # Homes under this worktree. orch_root is read/seed only (keystore copy).
 _BA_HERE="$(cd "$(dirname "$0")" && pwd)"
-if [ ! -f "$_BA_HERE/orch/ve-resolve-orch" ]; then
+if [ -f "$_BA_HERE/orch/ve-resolve-orch" ]; then
+  # shellcheck source=/dev/null
+  . "$_BA_HERE/orch/ve-resolve-orch"
+elif [ "$SINGLE_USER" = true ]; then
+  _ba_standalone_ve_helpers
+else
   echo "ERROR: missing $_BA_HERE/orch/ve-resolve-orch (run ./update-rules.sh from orchestration root)." >&2
   exit 1
 fi
-# shellcheck source=/dev/null
-. "$_BA_HERE/orch/ve-resolve-orch"
 if [ "$SINGLE_USER" = true ]; then
   ORCH_ROOT="$_BA_HERE"
   mkdir -p "$_BA_HERE/.gradle-home" || exit 1

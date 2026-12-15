@@ -38,14 +38,14 @@ A path is a BUILD INPUT when any of these hold (checked first; no no-build entry
     a script that reads docs/user-manual/manual.md makes that file an input, not all of docs/.
   - under third_party/ (checked before the rule above lists it): everything, except the files the
     orchestration rules manage there (the tickets pin, the libpin kit: rules.manifest entries of
-    class law, shared, opt, replace, master, local), which are tooling the build does not use
+    class law, shared, opt, replace, master, local, linked, root), which are tooling the build does not use
     unless a script refers to them.
 Otherwise it is NO-BUILD only when it matches the no-build list, else it is a BUILD INPUT:
   - built in: work-history/**, docs/**, fastlane/**, fdroid/**, sandbox/**, plans/**,
     dev-ai-interaction/**, .grok/**, .agents/**, .gemini/**, .claude/**, roles/**, probes/**,
     top-level *.md and *.txt, LICENSE*, .gitignore, rules.manifest, rules.manifest.local;
   - every path the orchestration rules manage (rules.manifest and rules.manifest.local entries
-    of class law, shared, opt, replace, master, local);
+    of class law, shared, opt, replace, master, local, linked, root);
   - project.config build_skip_paths=GLOB... (space separated), read from the commit's tree
     only: an untracked project.config (the usual case) adds nothing, because the versionName
     must not depend on a file F-Droid's clone does not have.
@@ -62,7 +62,7 @@ BUILT_IN = ["work-history/**", "docs/**", "fastlane/**", "fdroid/**", "sandbox/*
             "dev-ai-interaction/**", ".grok/**", ".agents/**", ".gemini/**", ".claude/**",
             "roles/**", "probes/**", "*.md", "*.txt", "LICENSE*", ".gitignore",
             "rules.manifest", "rules.manifest.local"]
-MANIFEST_CLASSES = {"law", "shared", "opt", "replace", "master", "local"}
+MANIFEST_CLASSES = {"law", "shared", "opt", "replace", "master", "local", "linked", "root"}
 TOP_INPUT_FILES = {"settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts",
                    "gradle.properties", "gradlew", "gradlew.bat", "local.properties",
                    "project-facts.md", "project.config", "build_app", "android-build-info",

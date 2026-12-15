@@ -9,3 +9,5 @@
 # deploy-orchestration publishing rules and build scripts from orchestration-example
 ^rules: sync from .+@[0-9a-f]+$
 ^rules: install build-examples/\S+ from \S+@[0-9a-f]+$
+# build_app --new-version (or --release-tag) empty commit when nothing else was committed
+^New versionName \(build_app --new-version\)$

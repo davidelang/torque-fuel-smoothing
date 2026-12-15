@@ -12,12 +12,6 @@ refresh-shell
 # Managed by deploy-orchestration from orchestration-example. Keep project-specific ignores outside this block.
 # third_party: ignore checkouts/local state; track tool + pin contract under each lib dir
 third_party/*
-!third_party/fetch-deps
-!third_party/get-artifacts
-!third_party/VERSION
-!third_party/libpin-bwrap
-!third_party/libpin-landlock
-!third_party/libpin-sandbox
 !third_party/README.md
 !third_party/*/
 third_party/*/src/
