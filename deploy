@@ -164,6 +164,40 @@ cfg() {
   sed -n "/^$1=/{s/^$1=//;p;q}" project.config | tr -d '\r'
 }
 
+# Release pointers (never the keys themselves): release.config (tracked on master, so every
+# worktree and a standalone clone has it), then release.local (untracked, per user or machine;
+# it wins), then project.config as a transitional fallback (rel_deprecation_note says so once).
+# A leading ~ expands to the home of the user who ran the script (BUILD_APP_INVOKER after a re-exec).
+REL_KEYS="play_application_id release_bundle_task release_bundle_path release_key_alias release_keystore play_service_account_json release_gradle_args java_home"
+_rel_file_value() {  # _rel_file_value FILE KEY: last KEY= line of FILE, else nothing
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tr -d '\r' | tail -1
+}
+rel() {  # rel KEY: release pointer value, empty when unset everywhere
+  local v h u
+  v=$(_rel_file_value release.local "$1")
+  [ -n "$v" ] || v=$(_rel_file_value release.config "$1")
+  [ -n "$v" ] || v=$(cfg "$1")
+  case "$v" in
+    "~"|"~/"*)
+      u="${BUILD_APP_INVOKER:-$(id -un)}"
+      h=$(getent passwd "$u" | cut -d: -f6)
+      [ -n "$h" ] || h="$HOME"
+      v="$h${v#\~}" ;;
+  esac
+  printf '%s' "$v"
+}
+rel_deprecation_note() {  # once per run: keys found only in project.config
+  local k old=""
+  for k in $REL_KEYS; do
+    if [ -z "$(_rel_file_value release.local "$k")" ] && [ -z "$(_rel_file_value release.config "$k")" ] \
+       && [ -n "$(cfg "$k")" ]; then
+      old="$old $k"
+    fi
+  done
+  [ -z "$old" ] || echo "NOTE: deprecated: read from project.config:$old. Move the pointers to release.config (tracked) or release.local (untracked overrides, java_home)." >&2
+}
+
 # Standalone checkout: master without the orchestration branch has no orch/ve-resolve-orch.
 # Single-user mode then defines the few helpers it uses from that file here (same behavior;
 # keep in sync with orch/ve-resolve-orch). With orch/ve-resolve-orch present it is always used.
@@ -388,13 +422,10 @@ if [ "$play" -eq 1 ]; then
       exit 1
     fi
   done
-  if [ ! -f project.config ]; then
-    echo "ERROR: deploy --play needs play_service_account_json= in project.config, and $(pwd) has none" >&2
-    exit 1
-  fi
-  PLAY_KEY=$(cfg play_service_account_json)
+  rel_deprecation_note
+  PLAY_KEY=$(rel play_service_account_json)
   if [ -z "$PLAY_KEY" ]; then
-    echo "ERROR: play_service_account_json unset in project.config (absolute path to the Play service-account JSON)" >&2
+    echo "ERROR: play_service_account_json is not set in $(pwd)/release.config or $(pwd)/release.local (path to the Play service-account JSON; a leading ~ is allowed)" >&2
     exit 1
   fi
   if [ ! -f "$PLAY_KEY" ] || [ ! -r "$PLAY_KEY" ]; then

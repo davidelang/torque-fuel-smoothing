@@ -284,6 +284,43 @@ cfg() {
   sed -n "s/^$1=//p" project.config | tr -d '\r' | head -1
 }
 
+# Release pointers (never the keys themselves): release.config (tracked on master, so every
+# worktree and a standalone clone has it), then release.local (untracked, per user or machine;
+# it wins), then project.config as a transitional fallback (rel_deprecation_note says so once).
+# A leading ~ expands to the home of the user who ran the script (BUILD_APP_INVOKER after a re-exec).
+REL_KEYS="play_application_id release_bundle_task release_bundle_path release_key_alias release_keystore play_service_account_json release_gradle_args java_home"
+_rel_file_value() {  # _rel_file_value FILE KEY: last KEY= line of FILE, else nothing
+  [ -f "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tr -d '\r' | tail -1
+}
+rel() {  # rel KEY: release pointer value, empty when unset everywhere
+  local v h u
+  v=$(_rel_file_value release.local "$1")
+  [ -n "$v" ] || v=$(_rel_file_value release.config "$1")
+  [ -n "$v" ] || v=$(cfg "$1")
+  case "$v" in
+    "~"|"~/"*)
+      u="${BUILD_APP_INVOKER:-$(id -un)}"
+      h=$(getent passwd "$u" | cut -d: -f6)
+      [ -n "$h" ] || h="$HOME"
+      v="$h${v#\~}" ;;
+  esac
+  printf '%s' "$v"
+}
+rel_deprecation_note() {  # once per run: keys found only in project.config
+  local k old=""
+  for k in $REL_KEYS; do
+    if [ -z "$(_rel_file_value release.local "$k")" ] && [ -z "$(_rel_file_value release.config "$k")" ] \
+       && [ -n "$(cfg "$k")" ]; then
+      old="$old $k"
+    fi
+  done
+  [ -z "$old" ] || echo "NOTE: deprecated: read from project.config:$old. Move the pointers to release.config (tracked) or release.local (untracked overrides, java_home)." >&2
+}
+if [ -z "${BUILD_APP_INVOKER:-}" ]; then
+  rel_deprecation_note
+fi
+
 # Script dir (needed before re-exec, so a Play versionCode query can run as the invoker).
 _BA_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -429,11 +466,11 @@ _ba_play_will_run() {
 query_play_upstream_version_code() {
   local sa pkg aab play_query_aab line aapt2 work _bin
   local -a _pp_query
-  sa="${PLAY_SA_JSON:-$(cfg play_service_account_json)}"
-  pkg="${PLAY_APP_ID:-$(cfg play_application_id)}"
-  aab="${AAB:-$(cfg release_bundle_path)}"
+  sa="${PLAY_SA_JSON:-$(rel play_service_account_json)}"
+  pkg="${PLAY_APP_ID:-$(rel play_application_id)}"
+  aab="${AAB:-$(rel release_bundle_path)}"
   if [ -z "$sa" ]; then
-    echo "ERROR: play_service_account_json is not set (needed to query Play for the next versionCode). Nothing built or committed." >&2
+    echo "ERROR: play_service_account_json is not set in release.config or release.local (needed to query Play for the next versionCode). Nothing built or committed." >&2
     exit 1
   fi
   if [[ "$sa" != /* ]]; then
@@ -553,8 +590,12 @@ if _ba_play_will_run "$@"; then
   elif [ -n "${BUILD_APP_INVOKER:-}" ]; then
     accept_play_upstream_version_code "${BUILD_APP_PLAY_UPSTREAM_VERSION_CODE:-}"
   else
-    _sa=$(cfg play_service_account_json)
-    if [ -z "$_sa" ] || [ ! -r "$_sa" ]; then
+    _sa=$(rel play_service_account_json)
+    if [ -z "$_sa" ]; then
+      echo "ERROR: play_service_account_json is not set in $(pwd)/release.config or $(pwd)/release.local (needed to query Play for the next versionCode). Nothing built or committed." >&2
+      exit 1
+    fi
+    if [ ! -r "$_sa" ]; then
       echo "ERROR: play_service_account_json${_sa:+ ($_sa)} is not readable by $CODER_USER. Run ./build_app as $PRIMARY_USER so the Play versionCode query can run before the re-exec as $CODER_USER. Nothing built or committed." >&2
       exit 1
     fi
@@ -605,13 +646,13 @@ if [ ! -x "$_BA_INFO" ]; then
   exit 1
 fi
 
-# The JDK running Gradle and keytool: java_home= from project.config when set (strict), else the
+# The JDK running Gradle and keytool: java_home= from release.local (rel) when set (strict), else the
 # OS default java on PATH (resolved through its symlinks; printed).
-JAVA_HOME_CFG=$(cfg java_home)
+JAVA_HOME_CFG=$(rel java_home)
 if [ -z "$JAVA_HOME_CFG" ]; then
   if ! _ba_java=$(command -v java); then
-    echo "ERROR: java_home is not set in project.config and there is no java on PATH." >&2
-    echo "  Install a JDK, or set java_home=/absolute/jdk/home in project.config." >&2
+    echo "ERROR: java_home is not set in release.local or release.config and there is no java on PATH." >&2
+    echo "  Install a JDK, or set java_home=/absolute/jdk/home in release.local." >&2
     exit 1
   fi
   _ba_java=$(readlink -f "$_ba_java") || exit 1
@@ -788,12 +829,12 @@ if [ -n "$SIGN_SOURCE" ]; then
     exit 1
   fi
 fi
-# Play key $1: project.config in multi-user mode; in single-user mode only what was passed explicitly.
+# Play key $1: release.config / release.local (rel); in single-user mode an explicit option wins.
 play_key() {
-  if [ "$SINGLE_USER" = true ]; then
-    printf '%s' "${SIGN[$1]:-}"
+  if [ "$SINGLE_USER" = true ] && [ -n "${SIGN[$1]:-}" ]; then
+    printf '%s' "${SIGN[$1]}"
   else
-    cfg "$1"
+    rel "$1"
   fi
 }
 
@@ -928,11 +969,11 @@ if [ "$BUILD_PLAY" = true ]; then
   [ -z "$PLAY_SA_JSON" ] && _ba_missing="$_ba_missing play_service_account_json"
   if [ -n "$_ba_missing" ]; then
     if [ "$SINGLE_USER" = false ]; then
-      echo "ERROR: the Play build is selected but these keys are unset in $(pwd)/project.config:$_ba_missing" >&2
+      echo "ERROR: the Play build is selected but these keys are unset in $(pwd)/release.config and $(pwd)/release.local:$_ba_missing" >&2
     else
       echo "ERROR: the Play build is selected in single-user mode; these signing keys were not given:$_ba_missing" >&2
-      echo "  Pass them with --signing-config FILE (key=value lines) or --release-keystore, --release-key-alias," >&2
-      echo "  --release-bundle-task, --release-bundle-path (no project.config is read for them)." >&2
+      echo "  Put them in release.config (tracked pointers) or release.local, or pass them with --signing-config FILE" >&2
+      echo "  (key=value lines) or --release-keystore, --release-key-alias, --release-bundle-task, --release-bundle-path." >&2
     fi
     echo "  Example: release_keystore=/home/$PRIMARY_USER/keys/<app>-upload.jks" >&2
     echo "           release_key_alias=upload" >&2
